@@ -288,6 +288,15 @@ def run(prompt, output, native=None, *, exit_process=False):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ['--check-runtime']:
+        try:
+            from hermes_cli import main as cli, config, oneshot
+            import run_agent as agent
+            _preflight(agent, oneshot, cli, config)
+        except (Exception, SystemExit):
+            return 1
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', action='version', version=VERSION)
     commands = parser.add_subparsers(dest='command', required=True)
