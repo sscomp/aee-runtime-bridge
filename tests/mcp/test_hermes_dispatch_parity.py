@@ -7,12 +7,13 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from aee.mcp_runtime.authorization import digest
 from aee.mcp_runtime.budget import ExecutionBudget
-from aee.mcp_runtime import job_adapters
+from aee.mcp_runtime import job_adapters, process
 from aee.mcp_runtime.store import JobError
 from aee.mcp_runtime.trusted_dispatch import PROOF, VerifiedSecureMCP, secure_mcp_transport
 
@@ -33,7 +34,9 @@ else:
         # Native terminal tools use their own start_new_session.
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)'],
                                  start_new_session=True)
-        Path('pids').write_text(f'{os.getpid()} {child.pid}')
+        ready = Path('pids.tmp')
+        ready.write_text(f'{os.getpid()} {child.pid}')
+        ready.rename('pids')
         child.wait()
     if task == 'oversize':
         print('x' * 8192)
@@ -46,6 +49,21 @@ else:
     print(json.dumps({'type': 'result', 'text': answer,
                       'exit_code': int(task == 'provider-failed')}))
     print('provider diagnostic ' + 'sk-' + 'synthetic-canary-token', file=sys.stderr)
+'''
+
+FAILING_GUARD = '''
+import json, signal, sys, time
+from pathlib import Path
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(125))
+task = sys.stdin.read().split('Dispatched task:\\n', 1)[1]
+if task == 'guard-exits':
+    print(json.dumps({'type': 'result', 'text': 'would-be success', 'exit_code': 0}))
+    sys.exit(125)
+Path('guard-ready').touch()
+if task == 'oversize':
+    print('x' * 8192, flush=True)
+time.sleep(90)
 '''
 
 
@@ -101,6 +119,12 @@ class HermesDispatchParity(unittest.TestCase):
                 return json.loads(asyncio.run(self.gateway.aee_job_result(job_id)))
             time.sleep(.02)
         self.fail('Hermes fixture did not reach a terminal state')
+
+    def wait_ready(self, marker, *, timeout):
+        deadline = time.monotonic() + timeout
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(marker.exists(), f'Child did not publish {marker.name}')
 
     def test_modes_policy_and_cwd_refuse_before_start(self):
         for mode in ('read_only', 'write'):
@@ -167,37 +191,129 @@ class HermesDispatchParity(unittest.TestCase):
         for cancel in (True, False):
             pids = self.cwd / 'pids'
             with patch.object(self.gateway.EXECUTION_POLICY, 'for_agent',
-                              return_value=ExecutionBudget(wall_timeout_seconds=1.5)):
+                              return_value=ExecutionBudget(wall_timeout_seconds=15 if cancel else 6)):
                 job_id = self.dispatch('sleep')['job_id']
-            deadline = time.monotonic() + 1.2
-            while not pids.exists() and time.monotonic() < deadline:
-                time.sleep(.01)
+            self.wait_ready(pids, timeout=8 if cancel else 3)
             worker, tool = [int(pid) for pid in pids.read_text().split()]
             self.assertNotEqual(os.getpgid(worker), os.getpgid(tool))
             if cancel:
                 pending = json.loads(asyncio.run(self.gateway.aee_job_result(job_id)))
                 self.assertEqual(pending['error_code'], 'JOB_NOT_COMPLETE')
                 self.assertTrue(json.loads(asyncio.run(self.gateway.aee_job_cancel(job_id)))['ok'])
-            result = self.read(job_id)
+            result = self.read(job_id, timeout=10)
             self.assertEqual(result['status'], 'cancelled' if cancel else 'timed_out')
+            self.assertEqual(result['error_code'], 'EXECUTION_CANCELLED' if cancel else 'EXECUTION_TIMEOUT')
             for pid in (worker, tool):
                 self.assertFalse(Path(f'/proc/{pid}').exists())
             pids.unlink()
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux descendant reaper')
+    def test_guard_failure_preserves_terminal_reason_and_records_cleanup(self):
+        (self.root / 'process_guard.py').write_text(FAILING_GUARD)
+        ready = self.cwd / 'guard-ready'
+        cases = [('guard-exits', 'failed', 'EXECUTION_FAILED'),
+                 ('oversize', 'failed', 'SPOOL_QUOTA_EXCEEDED'),
+                 ('cancel', 'cancelled', 'EXECUTION_CANCELLED'),
+                 ('timeout', 'timed_out', 'EXECUTION_TIMEOUT')]
+        with patch.object(process, '__file__', str(self.root / 'process.py')):
+            for task, status, code in cases:
+                with self.subTest(task=task):
+                    budget = ExecutionBudget(wall_timeout_seconds=5 if task == 'timeout' else 15,
+                                             spool_max_bytes_per_stream=1024)
+                    with patch.object(self.gateway.EXECUTION_POLICY, 'for_agent', return_value=budget):
+                        job_id = self.dispatch(task)['job_id']
+                    if task == 'cancel':
+                        self.wait_ready(ready, timeout=5)
+                        self.assertTrue(json.loads(asyncio.run(self.gateway.aee_job_cancel(job_id)))['ok'])
+                    result = self.read(job_id, timeout=10)
+                    self.assertFalse(result['ok'])
+                    self.assertEqual((result['status'], result['error_code'], result['exit_code']),
+                                     (status, code, 125))
+                    diagnostic = 'Hermes process guard could not verify cleanup'
+                    if task == 'guard-exits':
+                        self.assertEqual(result['error'], diagnostic)
+                    else:
+                        self.assertTrue(result['error'].startswith(diagnostic + '. '))
+                    self.assertEqual(result['execution']['streaming']['failure_stage'], code)
+                    self.assertEqual(self.gateway.JOB_STORE.get(job_id)['error'], result['error'])
+                    ready.unlink(missing_ok=True)
+
     def test_mise_target_is_selected_outside_job_and_pinned(self):
-        shims = self.root / 'shims'
-        shims.mkdir()
         mise = self.root / 'mise'
-        shim = shims / 'hermes'
-        shim.symlink_to(mise)
-        mise.write_text(f'#!/bin/sh\n[ "$PWD" = / ] || exit 3\nprintf "%s\\n" "{self.cli}"\n')
+        alternate = self.cwd / 'other-hermes'
+        alternate.write_text('#!/bin/sh\nexit 31\n')
+        alternate.chmod(0o700)
+        (self.cwd / 'mise.toml').write_text('[tools]\nhermes = "other"\n')
+        mise.write_text(f'''#!/bin/sh
+if [ "$1" = which ]; then
+    if [ -f mise.toml ]; then printf '%s\\n' '{alternate}'
+    else printf '%s\\n' '{self.cli}'; fi
+else
+    exec '{alternate}' "$@"
+fi
+''')
         mise.chmod(0o700)
+        path = f'{self.root}:/usr/bin:/bin'
+        with patch.dict(job_adapters._VERSION_ENV, {'PATH': path}):
+            for directory, hard_link in [('shims', False), ('custom-bin', False), ('hard-links', True)]:
+                with self.subTest(directory=directory):
+                    shim = self.root / directory / 'hermes'
+                    shim.parent.mkdir()
+                    (shim.hardlink_to if hard_link else shim.symlink_to)(mise)
+                    os.environ['A3_ADAPTER_HERMES_BIN'] = str(shim)
+                    self.assertEqual(self.gateway.discover_agent('hermes')['executable'], str(self.cli))
+                    result = self.read(self.dispatch('ok')['job_id'])
+                    self.assertTrue(result['ok'], result)
+                    self.assertEqual(result['summary'], str(self.cwd))
+
+    def test_mise_ambiguous_and_recursive_targets_are_refused(self):
+        mise = self.root / 'mise'
+        shim = self.root / 'hermes-aee'
+        mise.write_text(f'#!/bin/sh\nprintf "%s\\n" "{shim}"\n')
+        mise.chmod(0o700)
+        shim.symlink_to(mise)
         os.environ['A3_ADAPTER_HERMES_BIN'] = str(shim)
-        self.assertEqual(job_adapters.resolve_adapter('hermes')[1], str(self.cli))
-        self.assertEqual(self.gateway.discover_agent('hermes')['executable'], str(self.cli))
+        for path in (str(self.cwd), str(self.root)):
+            with self.subTest(path=path), patch.dict(job_adapters._VERSION_ENV, {'PATH': path}):
+                with self.assertRaises(JobError) as refused:
+                    job_adapters.resolve_adapter('hermes')
+                self.assertEqual(refused.exception.code, 'ADAPTER_NOT_INSTALLED')
+
+    def test_oneshot_platform_gate_preserves_legacy_launch_contracts(self):
+        for platform in ('linux', 'darwin', 'win32'):
+            with self.subTest(platform=platform), patch.object(process, 'sys', SimpleNamespace(platform=platform)):
+                launch = {'prefix': ['fixture-python', '-I', 'fixture-wrapper']}
+                with patch.object(job_adapters, '_hermes_launch', return_value=launch):
+                    capability = job_adapters.autonomous_capability('hermes')
+                    self.assertEqual(capability['autonomous_supported'], platform == 'linux')
+                    if platform == 'linux':
+                        metadata = job_adapters.adapter_execution_metadata('hermes', 'autonomous')
+                        self.assertEqual(metadata['adapter']['hermes_launch'], launch)
+                    else:
+                        self.assertEqual(capability['reason'], 'ADAPTER_UNSUPPORTED')
+                        self.assertEqual(self.dispatch('ok')['error_code'], 'ADAPTER_UNSUPPORTED')
+                        self.assertEqual(self.gateway.JOB_STORE.list_ids(), [])
+                        with self.assertRaisesRegex(JobError, 'Descendant cleanup requires Linux'):
+                            process.run_streamed([], env={}, stdin=b'', budget=None, spool=None,
+                                                 parser=None, reap_descendants=True)
+                if platform == 'win32':
+                    continue
+                explicit = self.root / 'hermes-aee'
+                if not explicit.exists():
+                    explicit.symlink_to(self.cli)
+                for cli in (self.cli, explicit):
+                    os.environ['A3_ADAPTER_HERMES_BIN'] = str(cli)
+                    spec, executable = job_adapters.resolve_adapter('hermes')
+                    self.assertEqual(executable, str(cli))
+                    self.assertIsNone(job_adapters.verify_autonomous_capabilities('hermes', executable))
+                    argv = spec.build_argv(str(self.cwd), executable, 'autonomous')
+                    self.assertEqual('--toolsets' in argv, cli == self.cli)
 
     @patch.object(job_adapters, '_check_hermes_runtime')
     def test_oneshot_uses_packaged_interpreter_and_refuses_false_positives(self, runtime):
+        reaping = patch.object(job_adapters, 'supports_descendant_reaping', return_value=True)
+        reaping.start()
+        self.addCleanup(reaping.stop)
         help_text = ('--query-file {-} --yolo --toolsets --format {text}', '--oneshot')
         launcher = f'#!{sys.executable}\nfrom hermes_cli.main import main\n'
         self.cli.write_text(launcher)

@@ -5,6 +5,7 @@ import os
 import selectors
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 
@@ -147,10 +148,16 @@ def run_bounded(argv, *, env, stdin=b"", limits=Limits(), cwd=None, on_start=Non
                 stream.close()
 
 
+def supports_descendant_reaping():
+    return sys.platform.startswith('linux')
+
+
 def run_streamed(argv, *, env, stdin, budget, spool, parser, cwd=None,
                  on_start=None, cancel_event=None, redact=lambda x: x, cwd_fd=None,
                  stdin_prefix=b'', reap_descendants=False):
     """Generic-adapter runner. Legacy approved broker contract stays explicit."""
+    if reap_descendants and not supports_descendant_reaping():
+        raise JobError('ADAPTER_UNSUPPORTED', 'Descendant cleanup requires Linux')
     if len(stdin) > 32000:
         raise JobError('INVALID_TASK', 'Task input exceeds byte limit')
     stdin = stdin_prefix + stdin
@@ -163,9 +170,7 @@ def run_streamed(argv, *, env, stdin, budget, spool, parser, cwd=None,
     error = None
     final = None
     try:
-        import sys
         from pathlib import Path
-        reap_descendants = reap_descendants and sys.platform.startswith('linux')
         guarded = [sys.executable, str(Path(__file__).with_name('process_guard.py')),
                    str(os.getpid())]
         if reap_descendants:
@@ -229,12 +234,14 @@ def run_streamed(argv, *, env, stdin, budget, spool, parser, cwd=None,
         # decide a job when the process exited cleanly.
         if code in {-signal.SIGXCPU, 128 + signal.SIGXCPU, -signal.SIGXFSZ, 128 + signal.SIGXFSZ}:
             raise JobError('RESOURCE_LIMIT_EXCEEDED', 'Executor exhausted inherited OS resource budget', exit_code=code)
-        if code != 0:
+        # Exit 125 on the guarded route is classified by cleanup below.
+        if code != 0 and not (reap_descendants and code == 125):
             raise JobError('EXECUTION_FAILED', f'Executor exited {code}', exit_code=code)
-        parser.feed(b'', eof=True)
-        if parser.error is not None:
-            raise parser.error
-        final = parser.result()
+        if code == 0:
+            parser.feed(b'', eof=True)
+            if parser.error is not None:
+                raise parser.error
+            final = parser.result()
     except JobError as exc:
         error = exc
     except OSError:
@@ -246,11 +253,16 @@ def run_streamed(argv, *, env, stdin, budget, spool, parser, cwd=None,
                 try:
                     if process.poll() is None:
                         process.terminate()
-                    guard_code = process.wait(timeout=3)
-                    if guard_code == 125:
-                        error = JobError('EXECUTION_FAILED', 'Hermes process guard could not verify cleanup')
+                    cleanup_failed = process.wait(timeout=3) == 125
                 except (OSError, subprocess.TimeoutExpired):
-                    error = JobError('EXECUTION_FAILED', 'Hermes process guard could not verify cleanup')
+                    cleanup_failed = True
+                if cleanup_failed:
+                    diagnostic = 'Hermes process guard could not verify cleanup'
+                    if error is None:
+                        error = JobError('EXECUTION_FAILED', diagnostic)
+                    else:
+                        error = JobError(error.code, f'{diagnostic}. {error.message}',
+                                         failure=error.failure, context=error.context)
             kill_group(process)
             if code is None:
                 code = process.returncode

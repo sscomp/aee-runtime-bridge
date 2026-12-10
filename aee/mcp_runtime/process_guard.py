@@ -16,6 +16,9 @@ def _reap_descendants():
     # Linux reparents orphaned descendants here, even across setsid().
     # Only this single-threaded guard waits on its children, so their PIDs
     # cannot be reused between reading children and signaling them.
+    # The bounded sweep can end before a D-state task services SIGKILL or
+    # before a burst of forked descendants is fully reaped. A false result
+    # leaves cleanup unverified and maps to guard exit 125.
     children = Path(f'/proc/self/task/{os.getpid()}/children')
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:

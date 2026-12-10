@@ -381,7 +381,7 @@ _AGENT_COMMANDS: Dict[str, List[str]] = {
 
 
 def discover_agent(name: str) -> Dict[str, Any]:
-    """Discover one agent CLI. Read-only: which + `--version` only."""
+    """Report installed CLI identity and version, resolving Hermes mise shims first."""
     if name == "hermes":
         try:
             observed = adapter_identity(name)
