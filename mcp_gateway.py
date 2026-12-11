@@ -369,10 +369,6 @@ def _execution_identity() -> Dict[str, Any]:
 
 # Executable search order per agent: PATH first, then known mise/pipx layout.
 _AGENT_COMMANDS: Dict[str, List[str]] = {
-    "hermes": [
-        "hermes",
-        str(Path.home() / ".local/share/mise/installs/pipx-hermes-agent/latest/bin/hermes"),
-    ],
     "claude": [
         "claude",
         str(Path.home() / ".local/bin/claude"),
@@ -385,7 +381,16 @@ _AGENT_COMMANDS: Dict[str, List[str]] = {
 
 
 def discover_agent(name: str) -> Dict[str, Any]:
-    """Discover one agent CLI. Read-only: which + `--version` only."""
+    """Report installed CLI identity and version, resolving Hermes mise shims first."""
+    if name == "hermes":
+        try:
+            observed = adapter_identity(name)
+        except _JobError as error:
+            return {"agent": name, "installed": False, "available": False,
+                    "executable": None, "version": None, "error_code": error.code}
+        return {"agent": name, "installed": True, "available": True,
+                "executable": observed["executable"], "version": redact(observed["version"]),
+                "executable_sha256": observed["executable_sha256"]}
     candidates = _AGENT_COMMANDS.get(name, [])
     if name == "codex":
         try:

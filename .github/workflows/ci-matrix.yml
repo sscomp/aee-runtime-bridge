@@ -172,7 +172,7 @@ jobs:
           python -m compileall -q aee/mcp_runtime mcp_gateway.py
           python -m aee.mcp_runtime.packaging --help
       - name: Current MCP, job, broker and packaging regression
-        run: PYTHONPATH=.:tests/mcp python -m unittest discover -s tests/mcp -p 'test_*.py' -v
+        run: PYTHONPATH=.:tests/mcp setpriv --no-new-privs python -m unittest discover -s tests/mcp -p 'test_*.py' -v
       - name: Current adapters and bootstrap lifecycle
         run: >-
           PYTHONPATH=. python -m unittest

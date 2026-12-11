@@ -54,6 +54,30 @@ tail_omitted/truncated explicitly describe omissions. Process guardian uses Linu
 PR_SET_PDEATHSIG and kills its whole group on gateway death; no privilege or
 service management operation is needed.
 
+The MCP Hermes adapter admits the automatically selected packaged Python
+oneshot route only on Linux, where guarded streaming uses the descendant
+reaper, including for tools that open separate process groups. Capability
+discovery and dispatch admission refuse that route on macOS and other
+platforms. Existing native stream-json CLI and explicit `hermes-aee`
+launchers retain their platform-specific process-group contract. Discovery
+reports capability from local probes and leaves provider readiness to a
+separate qualification.
+
+The Linux guard bounds descendant cleanup to a two-second sweep. A task in
+uninterruptible kernel sleep (D state) may survive SIGKILL until the kernel
+operation returns. A burst of newly adopted descendants can also outlast the
+sweep. Guard exit 125 leaves cleanup unverified. The stored job error records
+the cleanup failure and retains any established timeout or cancellation code.
+Treat that job as incomplete operational cleanup. Before reusing its workspace
+or retrying, inspect the recorded process identity and private spool, verify
+whether descendants are still present, and escalate persistent D-state tasks
+to the host operator for investigation and recovery.
+
+Hermes backlog. The legacy native CLI help probe accepts advertised flags
+when choice lists are absent. A follow-up can verify the accepted stdin and
+stream-json values directly. The current Hermes JSONL parser fails the job on
+invalid or incomplete terminal output.
+
 Terminal diagnostic tails have an additional 512-byte-per-stream metadata ceiling
 within log_excerpt_bytes, so control-character JSON escaping cannot overflow the
 manifest. Recovery does not fabricate elapsed time or observed bytes after crash.

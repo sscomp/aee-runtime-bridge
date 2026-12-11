@@ -146,23 +146,25 @@ of running on a degraded policy.
 
 ### Hermes builds without stdin or JSONL CLI flags
 
-The optional `deploy/hermes-aee` wrapper adapts a compatible Hermes oneshot
-runtime to the gateway's stdin and JSONL contract. Set
-`A3_ADAPTER_HERMES_BIN` to the absolute wrapper path and retain the
-`hermes-aee` filename. Its `/usr/bin/env python3` shebang needs a gateway
-service `PATH` with trusted absolute entries. Select the interpreter that
-can import `hermes_cli.main`, `hermes_cli.config`, `hermes_cli.oneshot`, and
-`run_agent` directly. The help probe runs from `/` and the worker runs from
-the job directory. Both must resolve the same interpreter and module
-installation.
+Discovery and dispatch resolve the same Hermes executable. For a mise shim,
+the gateway resolves the installed target from `/` using the service account
+environment and records the target path and hash. A job's directory cannot
+choose a different mise installation. If the CLI advertises `--oneshot` and
+uses the packaged Python entry point, the gateway runs `deploy/hermes-aee`
+with that entry point's interpreter. This reuses the installed Hermes
+profile and keeps task text on stdin. The gateway checks the oneshot and
+callback API with a disposable profile, then checks the selected interpreter
+and wrapper hashes again before execution.
 
-Wrapper help checks module discovery without loading the Hermes profile.
-On launch, the wrapper checks the oneshot, agent, tool callback, terminal
-configuration, and cleanup APIs before inference. It requires the local
-terminal backend and sets `TERMINAL_CWD` in the worker to the job directory.
-An accepted run needs a complete native run record, a nonblank final answer,
-and valid, paired callbacks for every observed tool. The wrapper emits
-stream-local tool IDs and error indicators.
+An operator can still set `A3_ADAPTER_HERMES_BIN` to the absolute
+`deploy/hermes-aee` path. Keep the `hermes-aee` filename and put the Python
+interpreter that owns Hermes first on the service's trusted absolute `PATH`
+for this explicit route. The wrapper checks terminal configuration before
+inference, requires the local backend, and sets `TERMINAL_CWD` to the
+job directory. Success requires a complete native run, a nonblank final
+answer, and paired callbacks for every observed tool. The MCP dispatch
+schema accepts no Hermes provider or model override. Hermes resolves the
+default through its own environment and configuration.
 
 A qualified native Hermes CLI can also be selected by absolute path or by
 normal PATH discovery. The native command uses
@@ -173,12 +175,14 @@ event contract used by the gateway. Tool starts and results must pair by
 `isError`, and the final `result` must have integer `exit_code: 0` and
 nonblank `text`.
 
-A successful help probe reports advertised CLI flags. Wrapper preflight
-checks callable compatibility and the selected terminal backend at launch.
-Before allowing Hermes in trusted dispatch, qualify the selected route on
-each destination host with its service identity, interpreter, provider,
-working directory, tool evidence, and cleanup behavior. These checks apply
-to the autonomous route. Hermes `read_only` and `write` remain unsupported.
+The registry reports launch capabilities separately from policy admission.
+Qualify autonomous execution on each host with its service identity,
+interpreter, provider, working directory, tool evidence, and cleanup.
+On Linux the shared process guard reaps Hermes subprocesses even when native
+tools start separate sessions. macOS uses the existing process-group guard.
+Hermes `read_only` and `write` return `ADAPTER_UNSUPPORTED`. Safe mode
+disables customization and toolsets select tools. Neither establishes a
+filesystem, shell, or network boundary.
 
 ### Gateway installer
 

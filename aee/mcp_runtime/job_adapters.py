@@ -28,11 +28,12 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .process import Limits, run_bounded, run_streamed
+from .process import Limits, run_bounded, run_streamed, supports_descendant_reaping
 from .event_stream import EventParser
 from .store import AGENT_NAMES, JobError, output_limit_context
 
@@ -43,6 +44,7 @@ from .executor import final_agent_message as _codex_final_message
 VERSION_PROBE_TIMEOUT = 20
 _VERSION_ENV = {"HOME": os.environ.get("HOME", ""), "PATH": os.environ.get("PATH", "")}
 _HERMES_WRAPPER_NAME = "hermes-aee"
+_HERMES_WRAPPER = Path(__file__).resolve().parents[2] / "deploy" / _HERMES_WRAPPER_NAME
 
 
 @dataclass(frozen=True)
@@ -246,10 +248,9 @@ class _HermesAdapter(AdapterSpec):
             version_argv=("--version",),
             read_only_enforcement="UNSUPPORTED",
             enforcement_note=(
-                "hermes non-interactive toolset restriction (--toolsets "
-                "vocabulary) is not verifiable on this host; --safe-mode "
-                "semantics are unverified. Dispatch refuses rather than "
-                "simulate read-only compliance"),
+                "Hermes toolsets and safe mode do not establish filesystem "
+                "or side-effect isolation; read_only dispatch is refused"),
+            write_note="Hermes has no verified workspace-write and network boundary",
         )
 
     def build_argv(self, working_directory: str, executable: str,
@@ -287,12 +288,47 @@ def resolve_adapter(agent: str) -> Tuple[AdapterSpec, str]:
                 or not os.access(override, os.X_OK):
             raise JobError("ADAPTER_NOT_INSTALLED",
                            f"{spec.env_executable} override is not an executable absolute path")
-        return spec, override
-    found = shutil.which(spec.default_executable)
+    found = override or shutil.which(spec.default_executable)
+    if found is None and spec.name == 'hermes':
+        # Retain the registry's fallback for a service PATH without mise.
+        installed = Path.home() / '.local/share/mise/installs/pipx-hermes-agent/latest/bin/hermes'
+        found = shutil.which(str(installed))
     if found is None:
         raise JobError("ADAPTER_NOT_INSTALLED",
                        f"agent '{spec.name}' has no '{spec.default_executable}' executable on PATH")
+    if spec.name == 'hermes':
+        return spec, _resolve_hermes_launcher(found)
     return spec, found
+
+
+def _resolve_hermes_launcher(found: str) -> str:
+    # Match mise shims by file identity, including symlinks and hard links
+    # in custom directories. Resolve them under the gateway's startup PATH
+    # and global mise configuration, never from the task working directory.
+    path = os.pathsep.join(entry for entry in _VERSION_ENV['PATH'].split(os.pathsep)
+                           if os.path.isabs(entry))
+    mise = shutil.which('mise', path=path) if path else None
+    try:
+        if not os.path.isabs(found):
+            raise ValueError('relative launcher')
+        launcher = os.path.realpath(found, strict=True)
+        shim = mise is not None and os.path.samefile(launcher, mise)
+        if shim:
+            probe = run_bounded([mise, 'which', 'hermes'], env={**_VERSION_ENV, 'PATH': path},
+                                cwd='/', limits=Limits(timeout=20, stdout_bytes=4096, stderr_bytes=4096))
+            target = probe.stdout.decode().strip()
+            if probe.returncode or len(target.splitlines()) != 1 or not os.path.isabs(target):
+                raise ValueError('missing installed target')
+            launcher = os.path.realpath(target, strict=True)
+            if os.path.samefile(launcher, mise):
+                raise ValueError('recursive shim target')
+        if (Path(launcher).name == 'mise'
+                or not os.path.isfile(launcher) or not os.access(launcher, os.X_OK)):
+            raise ValueError('unverified Hermes launcher')
+    except (OSError, ValueError, JobError):
+        raise JobError('ADAPTER_NOT_INSTALLED', 'Could not pin the Hermes launcher') from None
+    # Preserve the explicit wrapper's configured argv[0], unless it was a shim.
+    return found if not shim and Path(found).name == _HERMES_WRAPPER_NAME else launcher
 
 
 def adapter_identity(agent: str) -> Dict[str, object]:
@@ -337,7 +373,9 @@ def adapter_execution_metadata(agent: str, mode: str = "read_only") -> Dict[str,
     """Execution proof recorded at admission; re-checked at dispatch time."""
     identity = adapter_identity(agent)
     if mode == 'autonomous':
-        verify_autonomous_capabilities(agent, identity['executable'])
+        launch = verify_autonomous_capabilities(agent, identity['executable'])
+        if agent == 'hermes' and launch is not None:
+            identity['hermes_launch'] = launch
     elif agent == 'pi':
         verify_pi_capabilities(identity['executable'])
     elif agent == 'claude' and mode == 'read_only':
@@ -357,9 +395,10 @@ def _sha256(path: str) -> str:
 
 def _probe_version(spec: AdapterSpec, executable: str) -> str:
     try:
-        completed = run_bounded([executable, *spec.version_argv], env=_VERSION_ENV, cwd='/',
-                                limits=Limits(timeout=VERSION_PROBE_TIMEOUT,
-                                              stdout_bytes=4096, stderr_bytes=4096))
+        argv = [executable, *spec.version_argv]
+        limits = Limits(timeout=VERSION_PROBE_TIMEOUT, stdout_bytes=4096, stderr_bytes=4096)
+        completed = (_hermes_probe(argv, limits) if spec.name == 'hermes'
+                     else run_bounded(argv, env=_VERSION_ENV, cwd='/', limits=limits))
         text = completed.stdout.decode("utf-8", "replace").strip()
         return text.splitlines()[0][:200] if text else f"exit={completed.returncode}"
     except (OSError, JobError):
@@ -388,8 +427,13 @@ def _execute_adapter_job(spec: AdapterSpec, executable: str, execution: Dict[str
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(('AEE_', 'A3_', 'MCP_BRIDGE_'))
            and key not in {"PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP"}}
+    launch = None
     if mode == "autonomous":
-        verify_autonomous_capabilities(spec.name, executable)
+        launch = verify_autonomous_capabilities(spec.name, executable)
+        if spec.name == 'hermes' and launch != identity.get('hermes_launch'):
+            raise JobError('EXECUTOR_IDENTITY_MISMATCH', 'Hermes launch method changed since admission')
+        if launch is not None and budget is None:
+            raise JobError('INVALID_EXECUTION_BUDGET', 'Hermes oneshot requires guarded streaming')
     elif mode == "write":
         if spec.write_enforcement == "UNSUPPORTED":
             raise JobError("ADAPTER_UNSUPPORTED",
@@ -411,7 +455,10 @@ def _execute_adapter_job(spec: AdapterSpec, executable: str, execution: Dict[str
     native_workdir = (authorization['working_directory']
                       if authorization.get('schema') == PROOF and mode != 'autonomous'
                       else working_directory)
-    argv = spec.build_argv(native_workdir, executable, mode)
+    if launch is not None and spec.name == 'hermes':
+        argv = [*launch['prefix'], *spec.build_argv(native_workdir, str(_HERMES_WRAPPER), mode)[1:]]
+    else:
+        argv = spec.build_argv(native_workdir, executable, mode)
     # A headless CLI can inherit connected AEE apps. Establish its worker
     # role explicitly so a vague smoke-test title cannot trigger a recursive
     # dispatch into its own single-active-job lease. Keep the admitted task
@@ -459,11 +506,18 @@ def _execute_adapter_job(spec: AdapterSpec, executable: str, execution: Dict[str
                         ('Uid:', 'Gid:', 'Groups:', 'CapEff:', 'NoNewPrivs:'))]}
         parser = EventParser(spec.name, budget.result_inline_bytes, budget.memory_capture_bytes)
         cwd_options = {'cwd_fd': cwd_fd} if cwd_fd is not None else {}
-        completed = run_streamed(argv, env=env, stdin=task_input, stdin_prefix=worker_prefix,
-                                 on_start=on_start,
-                                 budget=budget, spool=spool, parser=parser,
-                                 cwd=working_directory, cancel_event=cancel_event, redact=redact,
-                                 **cwd_options)
+        if spec.name == 'hermes' and (launch is not None or supports_descendant_reaping()):
+            cwd_options['reap_descendants'] = True
+        try:
+            completed = run_streamed(argv, env=env, stdin=task_input, stdin_prefix=worker_prefix,
+                                     on_start=on_start,
+                                     budget=budget, spool=spool, parser=parser,
+                                     cwd=working_directory, cancel_event=cancel_event, redact=redact,
+                                     **cwd_options)
+        except JobError:
+            if spec.name == 'hermes':
+                execution['tool_event_record'] = parser.tool_evidence()
+            raise
         execution['tool_event_record'] = parser.tool_evidence()
         if completed.returncode != 0:
             error = JobError('EXECUTION_FAILED', f'Executor exited {completed.returncode}',
@@ -529,28 +583,88 @@ _AUTONOMOUS_FLAGS = {
 }
 
 
+def _hermes_probe(argv, limits):
+    # Some Hermes builds initialize profile state even for CLI introspection.
+    with tempfile.TemporaryDirectory(prefix='aee-hermes-check-') as home:
+        return run_bounded(argv, cwd=home,
+                           env={**_VERSION_ENV, 'HOME': home, 'HERMES_HOME': home},
+                           limits=limits)
+
+
+def _hermes_help(prefix, *args):
+    result = _hermes_probe([*prefix, *args, '--help'],
+                           Limits(timeout=20, stdout_bytes=65536, stderr_bytes=8192))
+    if result.returncode:
+        raise ValueError('Hermes help probe failed')
+    return result.stdout.decode('utf-8', 'replace')
+
+
+def _has_flags(text, flags):
+    return all(re.search(r'(?<![\w-])' + re.escape(flag) + r'(?![\w-])', text) for flag in flags)
+
+
+def _check_hermes_runtime(prefix):
+    result = _hermes_probe([*prefix, '--check-runtime'],
+                           Limits(timeout=20, stdout_bytes=4096, stderr_bytes=4096))
+    if result.returncode:
+        raise ValueError('incompatible Hermes oneshot API')
+
+
+def _hermes_launch(executable):
+    help_text = _hermes_help([executable], 'chat')
+    required = _AUTONOMOUS_FLAGS['hermes']
+    if Path(executable).name == _HERMES_WRAPPER_NAME:
+        if _has_flags(help_text, required):
+            return None
+        raise ValueError('missing explicit wrapper flags')
+    choices = re.search(r'--format[ =]\{([^}]+)\}', help_text)
+    query_choices = re.search(r'--query-file[ =]\{([^}]+)\}', help_text)
+    if (_has_flags(help_text, (*required, '--toolsets'))
+            and (not choices or 'stream-json' in choices[1].split(','))
+            and (not query_choices or '-' in query_choices[1].split(','))):
+        return None
+
+    # The packaged Python entry point identifies the interpreter that owns
+    # Hermes. Reuse the accepted oneshot wrapper and keep the task on stdin.
+    if not _has_flags(_hermes_help([executable]), ('--oneshot',)):
+        raise ValueError('missing Hermes oneshot flag')
+    with open(executable, 'rb') as handle:
+        launcher = handle.read(4096)
+    shebang = launcher.splitlines()[0] if launcher else b''
+    interpreter = os.fsdecode(shebang[2:]) if shebang.startswith(b'#!') else ''
+    if (b'from hermes_cli.main import main' not in launcher.splitlines()
+            or not os.path.isabs(interpreter) or not os.access(interpreter, os.X_OK)):
+        raise ValueError('unrecognized Hermes Python launcher')
+    prefix = [interpreter, '-I', str(_HERMES_WRAPPER)]
+    if not _has_flags(_hermes_help(prefix, 'chat'), required):
+        raise ValueError('incompatible Hermes oneshot installation')
+    _check_hermes_runtime(prefix)
+    return {'prefix': prefix, 'interpreter_sha256': _sha256(interpreter),
+            'wrapper_sha256': _sha256(str(_HERMES_WRAPPER))}
+
+
 def verify_autonomous_capabilities(agent, executable):
     """Check advertised CLI flags for the selected mapping."""
-    args = ['exec', '--help'] if agent == 'codex' else ['chat', '--help'] if agent == 'hermes' else ['--help']
+    args = ['exec', '--help'] if agent == 'codex' else ['--help']
+    launch = None
     try:
-        result = run_bounded([executable, *args], env=_VERSION_ENV, cwd='/',
-                             limits=Limits(timeout=20, stdout_bytes=65536, stderr_bytes=8192))
-        text = result.stdout.decode('utf-8', 'replace')
-        if agent not in _AUTONOMOUS_FLAGS:
-            raise ValueError('unregistered autonomous mapping')
-        required = _AUTONOMOUS_FLAGS[agent]
-        if agent == 'hermes' and Path(executable).name != _HERMES_WRAPPER_NAME:
-            required += ('--toolsets',)
-        if result.returncode:
-            raise ValueError('help probe failed')
         if agent == 'hermes':
-            if any(not re.search(r'(?<![\w-])' + re.escape(flag) + r'(?![\w-])', text)
-                   for flag in required):
-                raise ValueError('missing advertised Hermes flag')
-        elif any(flag not in text for flag in required):
-            raise ValueError('missing native capabilities')
+            launch = _hermes_launch(executable)
+        else:
+            result = run_bounded([executable, *args], env=_VERSION_ENV, cwd='/',
+                                 limits=Limits(timeout=20, stdout_bytes=65536, stderr_bytes=8192))
+            text = result.stdout.decode('utf-8', 'replace')
+            if agent not in _AUTONOMOUS_FLAGS:
+                raise ValueError('unregistered autonomous mapping')
+            if result.returncode:
+                raise ValueError('help probe failed')
+            if any(flag not in text for flag in _AUTONOMOUS_FLAGS[agent]):
+                raise ValueError('missing native capabilities')
     except (OSError, ValueError, JobError):
         raise JobError('ADAPTER_UNSUPPORTED', 'Installed CLI lacks verified headless autonomous flags') from None
+    if launch is not None and not supports_descendant_reaping():
+        raise JobError('ADAPTER_UNSUPPORTED', 'Hermes oneshot requires Linux descendant cleanup')
+    return launch
 
 
 def autonomous_capability(agent):
