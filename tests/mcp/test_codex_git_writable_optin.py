@@ -21,7 +21,7 @@ class CodexGitWritableTests(unittest.TestCase):
         self.git_dir.mkdir(parents=True)
         self.write_argv = [
             "codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check",
-            "-c", "project_doc_max_bytes=65536",
+            "-c", "project_doc_max_bytes=65536", "-c", 'approval_policy="never"',
             "--sandbox", "workspace-write", "--cd", str(self.workdir), "-",
         ]
 
@@ -74,8 +74,11 @@ class CodexGitWritableTests(unittest.TestCase):
         for mode in ("read_only", "autonomous"):
             with self.subTest(mode=mode), patch.dict(os.environ, {"AEE_CODEX_GIT_WRITABLE": "1"}):
                 argv = self.codex.build_argv(str(self.workdir), "codex", mode)
-                self.assertEqual(argv.count("-c"), 1)
-                self.assertEqual(argv[argv.index("-c") + 1], "project_doc_max_bytes=65536")
+                overrides = ["project_doc_max_bytes=65536"]
+                if mode == "read_only":
+                    overrides.append('approval_policy="never"')
+                self.assertEqual([argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"],
+                                 overrides)
 
     @patch.dict(os.environ, {"AEE_CODEX_GIT_WRITABLE": "1"})
     def test_optin_path_is_escaped_as_one_toml_string(self):
@@ -93,7 +96,7 @@ class CodexGitWritableTests(unittest.TestCase):
             opted_in = self.codex.build_argv(str(self.workdir), "codex", "write")
         with patch.dict(os.environ, {"AEE_CODEX_GIT_WRITABLE": "0"}):
             default = self.codex.build_argv(str(self.workdir), "codex", "write")
-        self.assertEqual(opted_in.count("-c"), 2)
+        self.assertEqual(opted_in.count("-c"), 3)
         self.assertEqual(default, self.write_argv)
 
 
