@@ -111,7 +111,8 @@ class _CodexAdapter(AdapterSpec):
                     "--cd", ".", "-"]
         sandbox = "workspace-write" if mode == "write" else "read-only"
         argv = [executable, "exec", "--json", "--ephemeral", "--skip-git-repo-check",
-                *doc_limit, "--sandbox", sandbox, "--cd", working_directory]
+                *doc_limit, "-c", 'approval_policy="never"',
+                "--sandbox", sandbox, "--cd", working_directory]
         if mode != "write" or os.environ.get("AEE_CODEX_GIT_WRITABLE") != "1":
             return [*argv, "-"]
 

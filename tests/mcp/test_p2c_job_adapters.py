@@ -469,7 +469,7 @@ print(json.dumps({"type": "result",
         self.assertEqual(
             specs["codex"].build_argv("/abs/work", "codex"),
             ["codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check",
-             "-c", "project_doc_max_bytes=65536",
+             "-c", "project_doc_max_bytes=65536", "-c", 'approval_policy="never"',
              "--sandbox", "read-only", "--cd", "/abs/work", "-"])
         self.assertEqual(
             specs["pi"].build_argv("/abs/work", "pi"),
@@ -486,9 +486,10 @@ print(json.dumps({"type": "result",
         executable = "/synthetic/codex"
         common = [executable, "exec", "--json", "--ephemeral", "--skip-git-repo-check"]
         override = ["-c", "project_doc_max_bytes=65536"]
+        non_autonomous = override + ["-c", 'approval_policy="never"']
         for mode, tail in (
-            ("read_only", override + ["--sandbox", "read-only", "--cd", "/abs/work", "-"]),
-            ("write", override + ["--sandbox", "workspace-write", "--cd", "/abs/work", "-"]),
+            ("read_only", non_autonomous + ["--sandbox", "read-only", "--cd", "/abs/work", "-"]),
+            ("write", non_autonomous + ["--sandbox", "workspace-write", "--cd", "/abs/work", "-"]),
             ("autonomous", ["--dangerously-bypass-approvals-and-sandbox"]
              + override + ["--cd", ".", "-"]),
         ):
@@ -496,7 +497,6 @@ print(json.dumps({"type": "result",
                 argv = spec.build_argv("/abs/work", executable, mode)
                 self.assertEqual(argv, common + tail)
                 self.assertEqual(argv.count("project_doc_max_bytes=65536"), 1)
-                self.assertEqual(argv.count("-c"), 1)
                 self.assertEqual(argv[argv.index("-c") + 1], override[1])
 
     def test_m2_codex_project_doc_budget_argv_all_modes(self):
