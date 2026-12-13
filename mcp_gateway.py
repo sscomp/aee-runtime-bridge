@@ -983,11 +983,14 @@ def run_agent_job(job_id: str, task: str, working_directory: str, *, cancel_even
         spool_store.reconcile(budget.retention_seconds)
         spool = spool_store.create(job_id, budget, snapshot['revision'])
         execution['streaming'] = spool.metadata('running')
-        JOB_STORE.update(job_id, status="running", started_at=_now_iso(), execution=execution)
+        _update_adapter_job(job_id, status="running", started_at=_now_iso(), execution=execution)
         log.info("event=job_started job_id=%s adapter=%s", job_id, spec.name)
+        options = {}
+        if _l06 is not None and spec.name == 'hermes':
+            options['guard_started'] = lambda pid: _l06.capture_guard(job_id, pid)
         outcome = execute_adapter_job(spec, executable, execution, task, working_directory,
                                       limits=A3_LIMITS, cancel_event=cancel_event,
-                                      budget=budget, spool=spool, redact=redact, mode=mode)
+                                      budget=budget, spool=spool, redact=redact, mode=mode, **options)
         execution["streaming"] = outcome["streaming"]
         execution["adapter_proof"] = {
             "adapter": spec.name,
@@ -1013,7 +1016,7 @@ def run_agent_job(job_id: str, task: str, working_directory: str, *, cancel_even
             'status': 'completed', 'finished_at': _now_iso(), 'exit_code': outcome['exit_code'],
             'summary': summary, 'log_excerpt': outcome['log_excerpt'], 'artifacts': [],
             'truncated': clipped, 'execution': execution})
-        JOB_STORE.update(job_id, **fields)
+        _update_adapter_job(job_id, **fields)
         log.info("event=job_completed job_id=%s duration_ms=%d", job_id,
                  int((time.monotonic() - worker_started) * 1000))
         _notify_terminal(job_id, "completed", outcome["exit_code"], agent=spec.name)
@@ -1037,7 +1040,7 @@ def run_agent_job(job_id: str, task: str, working_directory: str, *, cancel_even
         fields = {'execution': execution, 'log_excerpt': diagnostic_tail} if isinstance(execution, dict) else {}
         fields.update(status=status, finished_at=_now_iso(), exit_code=error.exit_code,
                       error_code=error.code, error=redact(error.message))
-        JOB_STORE.update(job_id, **compact_adapter_terminal(record, fields))
+        _update_adapter_job(job_id, **compact_adapter_terminal(record, fields))
         _notify_terminal(job_id, status, error.exit_code, error_code=error.code,
                          agent=agent_name)
     except Exception as exc:
@@ -1056,7 +1059,7 @@ def run_agent_job(job_id: str, task: str, working_directory: str, *, cancel_even
         fields = compact_adapter_terminal(record, {
             'status': 'failed', 'finished_at': _now_iso(), 'error_code': 'EXECUTION_FAILED',
             'error': 'Isolated executor failed', 'execution': execution})
-        JOB_STORE.update(job_id, **fields)
+        _update_adapter_job(job_id, **fields)
         _notify_terminal(job_id, "failed", None, error_code="EXECUTION_FAILED",
                          agent=agent_name)
     finally:
@@ -1066,19 +1069,32 @@ def run_agent_job(job_id: str, task: str, working_directory: str, *, cancel_even
             spool_store.close()
         JOB_STORE.release(job_id)
         _dispatch_pool.pop(job_id, None)
-        _cancel_events.pop(job_id, None)
+        with _l06_lock:
+            _cancel_events.pop(job_id, None)
+            if _l06 is not None:
+                _l06.guards.pop(job_id, None)
 
 
 _dispatch_pool: Dict[str, threading.Thread] = {}
 _cancel_events: Dict[str, threading.Event] = {}
+_l06_lock = threading.RLock()
+_l06 = None
+
+
+def _update_adapter_job(job_id, **fields):
+    with _l06_lock:
+        return JOB_STORE.update(job_id, **fields)
 
 
 def _start_job_worker(job_id: str, task: str, working_directory: str, *,
-                      production_codex: bool = False) -> None:
+                      production_codex: bool = False, intent_record=None, intent_nonce=None) -> None:
     """Spawn the executor thread; single-flight by design (bootstrap)."""
     target = run_codex_job if production_codex else run_agent_job
     cancel_event = threading.Event()
-    _cancel_events[job_id] = cancel_event
+    with _l06_lock:
+        if _l06 is not None and intent_record is not None:
+            _l06.bind(intent_record, intent_nonce, cancel_event)
+        _cancel_events[job_id] = cancel_event
     t = threading.Thread(
         target=target,
         args=(job_id, task, working_directory),
@@ -1091,6 +1107,8 @@ def _start_job_worker(job_id: str, task: str, working_directory: str, *,
         t.start()
     except Exception:
         _dispatch_pool.pop(job_id, None)
+        with _l06_lock:
+            _cancel_events.pop(job_id, None)
         raise
 
 
@@ -1199,7 +1217,10 @@ def dispatch_job(
         trusted.check_start(authorization, agent_clean, mode_clean, task, workdir)
     data = JOB_STORE.create(agent_clean, task, workdir, mode_clean, execution=execution)
     try:
-        _start_job_worker(data["job_id"], task, workdir, production_codex=production_codex)
+        options = {}
+        if _l06 is not None and metadata and 'l06_nonce' in metadata:
+            options.update(intent_record=data, intent_nonce=metadata['l06_nonce'])
+        _start_job_worker(data["job_id"], task, workdir, production_codex=production_codex, **options)
     except Exception:
         JOB_STORE.update(data["job_id"], status="failed", finished_at=_now_iso(),
                          error_code="EXECUTION_FAILED", error="Worker could not start")
@@ -1538,29 +1559,34 @@ async def aee_job_cancel(job_id: str) -> str:
     whole process group is killed by the sandbox teardown. Terminal state
     (cancelled) is persisted by the worker; poll aee_job_status.
     """
-    try:
-        data = await asyncio.to_thread(JOB_STORE.get, job_id)
-    except _JobError as exc:
-        return json.dumps(job_error_payload(exc), ensure_ascii=False)
-    if data["status"] not in ACTIVE_STATES:
-        return json.dumps({
-            "ok": False,
-            "job_id": job_id,
-            "error_code": "JOB_NOT_ACTIVE",
-            "error": f"job is {data['status']}; cancel is only valid while queued/running",
-        }, ensure_ascii=False)
-    event = _cancel_events.get(job_id)
-    if event is None:
-        # Worker already finished or release raced the store read.
-        return json.dumps({
-            "ok": False,
-            "job_id": job_id,
-            "error_code": "JOB_NOT_ACTIVE",
-            "error": "job is no longer owned by a running worker",
-        }, ensure_ascii=False)
-    event.set()
-    return json.dumps({"ok": True, "job_id": job_id, "status": data["status"],
-                       "cancel": "requested"}, ensure_ascii=False)
+    return await asyncio.to_thread(_request_job_cancel, job_id)
+
+
+def _request_job_cancel(job_id):
+    with _l06_lock:
+        try:
+            data = JOB_STORE.get(job_id)
+        except _JobError as exc:
+            return json.dumps(job_error_payload(exc), ensure_ascii=False)
+        if data["status"] not in ACTIVE_STATES:
+            return json.dumps({
+                "ok": False,
+                "job_id": job_id,
+                "error_code": "JOB_NOT_ACTIVE",
+                "error": f"job is {data['status']}; cancel is only valid while queued/running",
+            }, ensure_ascii=False)
+        event = _cancel_events.get(job_id)
+        if event is None:
+            # Worker already finished or release raced the store read.
+            return json.dumps({
+                "ok": False,
+                "job_id": job_id,
+                "error_code": "JOB_NOT_ACTIVE",
+                "error": "job is no longer owned by a running worker",
+            }, ensure_ascii=False)
+        event.set()
+        return json.dumps({"ok": True, "job_id": job_id, "status": data["status"],
+                           "cancel": "requested"}, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------

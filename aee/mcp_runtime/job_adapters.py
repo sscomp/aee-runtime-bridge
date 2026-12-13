@@ -409,7 +409,7 @@ def _probe_version(spec: AdapterSpec, executable: str) -> str:
 def _execute_adapter_job(spec: AdapterSpec, executable: str, execution: Dict[str, object],
                         task: str, working_directory: str, *, limits: Limits,
                         cancel_event=None, budget=None, spool=None, redact=lambda x: x,
-                        mode: str = "read_only", cwd_fd=None) -> Dict[str, object]:
+                        mode: str = "read_only", cwd_fd=None, guard_started=None) -> Dict[str, object]:
     """Run one bounded adapter job; returns summary/log excerpt evidence.
 
     Mirrors the codex worker's semantics: the child process group is
@@ -490,6 +490,8 @@ def _execute_adapter_job(spec: AdapterSpec, executable: str, execution: Dict[str
                 raise JobError('INVALID_EXECUTION_BUDGET', 'Adapter does not support max_turns')
             argv += ['--max-turns', str(budget.max_turns)]
         def on_start(pid):
+            if guard_started is not None:
+                guard_started(pid)
             if mode == 'autonomous' or authorization.get('schema') == PROOF:
                 import sys
                 if sys.platform == 'darwin':
