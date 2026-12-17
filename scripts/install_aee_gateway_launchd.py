@@ -97,8 +97,18 @@ def launchd(*argv):
 
 def bootstrap(domain, unit, port):
     service = domain + '/' + unit.stem
-    if launchd('bootstrap', domain, str(unit)).returncode:
-        raise RuntimeError('LaunchAgent bootstrap failed')
+    # On Darwin bootout can return before launchd has retired the previous
+    # label and released all service bookkeeping. Retry only while the
+    # expected label is absent. Never adopt a service that appeared meanwhile.
+    for _ in range(10):
+        result = launchd('bootstrap', domain, str(unit))
+        if result.returncode == 0:
+            break
+        if result.returncode != 5 or launchd('print', service).returncode != 113:
+            raise RuntimeError(f'LaunchAgent bootstrap failed (exit {result.returncode})')
+        time.sleep(.2)
+    else:
+        raise RuntimeError('LaunchAgent bootstrap failed after bounded retry')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(35):
         report = launchd('print', service)
@@ -216,8 +226,21 @@ def stop_generation(generation, domain, label):
         if any(json.loads(item.read_bytes())['status'] in {'queued', 'running'}
                for item in store.glob('*JOB-*.json') if not item.is_symlink()):
             raise ValueError('Gateway queue is not drained')
-        if launchd('bootout', domain + '/' + label).returncode:
-            raise RuntimeError('Could not boot out managed LaunchAgent')
+        service = domain + '/' + label
+        result = launchd('bootout', service)
+        if result.returncode:
+            raise RuntimeError(f'Could not boot out managed LaunchAgent (exit {result.returncode})')
+        for _ in range(24):
+            if launchd('print', service).returncode == 113:
+                with socket.socket() as probe:
+                    try:
+                        probe.bind(('127.0.0.1', generation['port']))
+                    except OSError:
+                        pass
+                    else:
+                        return
+            time.sleep(.2)
+        raise RuntimeError('Managed LaunchAgent did not release the label and listener')
 
 
 def ownership(unit, mark, domain):
