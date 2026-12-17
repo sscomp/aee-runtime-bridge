@@ -6,8 +6,18 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+from typing import NamedTuple
 
 from .store import JobError
+
+
+class HermesPackage(NamedTuple):
+    python: str
+    entrypoint: str
+    root: Path
+    manifest_sha256: str
+    python_home: Path | None
 
 
 def _stamp(info):
@@ -81,8 +91,8 @@ def _verify_inventory(root, files, owners):
     return config
 
 
-def pinned_package():
-    """Return interpreter/entrypoint paths or None for legacy native installations."""
+def pinned_package(executable=None):
+    """Verify the package and, when supplied, bind it to the selected entrypoint."""
     path = os.environ.get('AEE_HERMES_PROBE_MANIFEST')
     pin = os.environ.get('AEE_HERMES_PROBE_MANIFEST_SHA256')
     if path is None and pin is None:
@@ -112,9 +122,44 @@ def pinned_package():
             raise ValueError('incomplete venv package')
         if not re.search(r'^include-system-site-packages\s*=\s*false\s*$', config, re.M | re.I):
             raise ValueError('system site-packages are not allowed')
-        return str(root / interpreter), str(root / entrypoint)
+        selected = str(root / entrypoint)
+        home = re.search(r'^home\s*=\s*(.+)$', config, re.M)
+        python_home = Path(home[1].strip()) if home else None
     except (OSError, KeyError, TypeError, ValueError):
         raise JobError('ADAPTER_UNSUPPORTED', 'Hermes probe dependency closure missing or invalid') from None
+    if executable is not None and executable != selected:
+        raise JobError('ADAPTER_UNSUPPORTED', 'Hermes executable differs from the pinned entrypoint')
+    return HermesPackage(str(root / interpreter), selected, root, pin, python_home)
+
+
+def darwin_probe_profile(home, executable, package):
+    """Allow probe file contents only from its CLI, runtime and disposable HOME."""
+    trees = {Path('/System'), Path('/usr/lib'), Path('/usr/share'), Path('/usr/bin'), Path('/bin'),
+             Path('/private/var/db/timezone'), Path(home)}
+    files = {Path(executable).resolve(strict=True), Path(sys._base_executable).resolve(strict=True)}
+    runtimes = {Path(sys.base_prefix)}
+    if package is not None:
+        trees.add(package.root)
+        if package.python_home is not None:
+            base = package.python_home
+            if not base.is_absolute() or base.name != 'bin':
+                raise JobError('ADAPTER_UNSUPPORTED', 'Hermes probe Python runtime path is invalid')
+            runtimes.add(base.resolve(strict=True).parent)
+    for runtime in runtimes:
+        lib = runtime / 'lib'
+        if lib.is_dir():
+            trees.add(lib.resolve(strict=True))
+        # Framework Python's executable can load its sibling Python dylib.
+        framework = runtime / 'Python'
+        if framework.is_file():
+            files.add(framework.resolve(strict=True))
+    reads = ' '.join(f'({kind} {json.dumps(str(path), ensure_ascii=False)})'
+                     for kind, paths in (('subpath', trees), ('literal', files)) for path in sorted(paths))
+    # Restrict regular file data while retaining inherited stdin/stdout pipes
+    # and system path metadata needed by dyld and the Python runtime.
+    return ('(version 1) (allow default) (deny network*) (deny file-write*) '
+            '(deny file-read-xattr) (deny file-read-data '
+            f'(require-all (vnode-type REGULAR-FILE) (require-not (require-any {reads}))))')
 
 
 def _walk_error(error):

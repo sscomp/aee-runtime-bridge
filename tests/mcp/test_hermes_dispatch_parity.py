@@ -75,7 +75,7 @@ class HermesDispatchParity(unittest.TestCase):
         self.cwd = self.root / 'work'
         self.cwd.mkdir()
         self.cli = self.root / 'hermes'
-        self.cli.write_text(f'#!{sys.executable}\n' + CLI)
+        self.cli.write_text(f'#!{sys._base_executable}\n' + CLI)
         self.cli.chmod(0o700)
         self.policy = self.root / 'policy.json'
         self.principal = digest('fixture-bridge')
@@ -261,6 +261,12 @@ fi
                     shim.parent.mkdir()
                     (shim.hardlink_to if hard_link else shim.symlink_to)(mise)
                     os.environ['A3_ADAPTER_HERMES_BIN'] = str(shim)
+                    if sys.platform == 'darwin':
+                        with patch.object(job_adapters, 'run_bounded') as probe:
+                            self.assertEqual(self.gateway.discover_agent('hermes')['error_code'],
+                                             'ADAPTER_NOT_INSTALLED')
+                            probe.assert_not_called()
+                        continue
                     self.assertEqual(self.gateway.discover_agent('hermes')['executable'], str(self.cli))
                     result = self.read(self.dispatch('ok')['job_id'])
                     self.assertTrue(result['ok'], result)

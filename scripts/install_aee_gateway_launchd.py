@@ -1,6 +1,7 @@
 """User-session deployment for the restricted MCP surface on macOS."""
 
 import fcntl
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -18,6 +19,11 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.validate_profiles import parse_env
+from aee.mcp_runtime.store import JobError, maintenance_lease
+
+
+class RecoveryFailed(RuntimeError):
+    pass
 
 
 def command(*argv):
@@ -52,17 +58,11 @@ def gateway_env(path, port):
         raise ValueError('Loader and Python overrides are not supported in the gateway environment')
     if 'PATH' in data and any(not Path(part).is_absolute() for part in data['PATH'].split(os.pathsep)):
         raise ValueError('Gateway PATH must contain only absolute directories')
-    store = Path(data.get('A3_JOB_STORE_DIR', ''))
-    if not store.is_absolute() or not store.is_dir() or store.resolve() != store:
-        raise ValueError('An existing canonical absolute job store is required')
-    info = store.stat()
-    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise ValueError('The job store must be owned by the gateway UID with mode 0700')
+    job_store_identity(data)
     if 'AEE_RUNTIME_MANIFEST' in data:
         raise ValueError('The Linux ELF/broker deployment manifest is unsupported by launchd')
     if policy := data.get('AEE_TRUSTED_DISPATCH_POLICY'):
         from aee.mcp_runtime.trusted_dispatch import TrustedDispatch
-        from aee.mcp_runtime.store import JobError
         try:
             principal = hashlib.sha256(data['MCP_BRIDGE_API_KEY'].strip().encode()).hexdigest()
             if not Path(policy).is_absolute() or principal not in TrustedDispatch(policy).policy()['principals']:
@@ -77,6 +77,16 @@ def gateway_env(path, port):
             and set(data['AEE_MCP_EXPOSED_TOOLS'].split(',')) != RESTRICTED_TOOLS):
         raise ValueError('Unexpected MCP tool exposure')
     return data
+
+
+def job_store_identity(config):
+    store = Path(config.get('A3_JOB_STORE_DIR', ''))
+    if not store.is_absolute() or store.resolve(strict=True) != store:
+        raise ValueError('An existing canonical absolute job store is required')
+    info = store.stat()
+    if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError('The job store must be owned by the gateway UID with mode 0700')
+    return {'root': str(store), 'device': info.st_dev, 'inode': info.st_ino}
 
 
 def atomic_write(path, data):
@@ -95,7 +105,7 @@ def launchd(*argv):
     return command('/bin/launchctl', *argv)
 
 
-def bootstrap(domain, unit, port):
+def bootstrap(domain, unit):
     service = domain + '/' + unit.stem
     # On Darwin bootout can return before launchd has retired the previous
     # label and released all service bookkeeping. Retry only while the
@@ -103,31 +113,38 @@ def bootstrap(domain, unit, port):
     for _ in range(10):
         result = launchd('bootstrap', domain, str(unit))
         if result.returncode == 0:
-            break
+            return
         if result.returncode != 5 or launchd('print', service).returncode != 113:
             raise RuntimeError(f'LaunchAgent bootstrap failed (exit {result.returncode})')
         time.sleep(.2)
     else:
         raise RuntimeError('LaunchAgent bootstrap failed after bounded retry')
+
+
+def wait_ready(service, port):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(35):
         report = launchd('print', service)
         pid = re.search(r'^\s*pid = (\d+)\s*$', report.stdout, re.M)
         try:
-            if pid:
+            if not report.returncode and pid:
                 with opener.open(f'http://127.0.0.1:{port}/health', timeout=1) as response:
-                    if json.load(response).get('pid') == int(pid[1]):
+                    health = json.load(response)
+                    if isinstance(health, dict) and health.get('pid') == int(pid[1]):
                         return
         except (OSError, ValueError):
             pass
         time.sleep(.25)
-    launchd('bootout', service)
     raise RuntimeError('LaunchAgent did not pass PID-matched loopback readiness')
 
 
 def deployment(args, python_literal):
     try:
         return _deployment(args, python_literal), 0
+    except RecoveryFailed as exc:
+        return {'result': 'ROLLBACK_FAILED', 'errors': [str(exc)], 'platform': 'darwin'}, 1
+    except JobError as exc:
+        return {'result': 'APPLY_FAILED', 'errors': [exc.message], 'platform': 'darwin'}, 1
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         # OSError includes paths and subprocess exceptions may include argv.
         msg = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
@@ -169,9 +186,11 @@ def _deployment(args, python_literal):
     with os.fdopen(fd, 'rb') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current, loaded = ownership(unit, mark, domain)
+        service = domain + '/' + label
         if args.uninstall:
             if loaded:
-                stop_generation(current, domain, label)
+                with maintenance_lease(**managed_store(current)):
+                    stop_generation(service, current['port'])
             unit.unlink(missing_ok=True)
             mark.unlink(missing_ok=True)
             return receipt | {'result': 'UNINSTALL_OK'}
@@ -182,6 +201,7 @@ def _deployment(args, python_literal):
             if target['unit'] != str(unit):
                 raise ValueError('Rollback generation belongs to another LaunchAgent')
             valid_generation(target)
+            managed_store(target)
             target_loaded = target['active']
         else:
             plan = inspect_plan(args, python_literal, unit, mark, domain)
@@ -189,61 +209,96 @@ def _deployment(args, python_literal):
             target_loaded = loaded or args.start
             if current and current['definition'] == target['definition'] and loaded == target_loaded:
                 return receipt | plan | {'result': 'APPLY_OK', 'changed': False, 'active': loaded}
+        store = managed_store(target)
         if loaded:
-            stop_generation(current, domain, label)
-        try:
-            if current:
-                atomic_write(previous, json.dumps(current | {'active': loaded}).encode())
-            install_generation(unit, mark, target)
-            if target_loaded:
-                bootstrap(domain, unit, target['port'])
-        except BaseException:
-            # Restore only the installer-managed generation and service.
-            if current:
-                install_generation(unit, mark, current)
-                if loaded:
-                    bootstrap(domain, unit, current['port'])
-            else:
-                unit.unlink(missing_ok=True)
-                mark.unlink(missing_ok=True)
-            raise
+            if managed_store(current) != store:
+                raise ValueError('An active LaunchAgent cannot change its job store')
+            valid_generation(current)
+        lease = (maintenance_lease(**store, create=not loaded)
+                 if loaded or target_loaded else nullcontext())
+        with lease:
+            replace_generation(unit, mark, previous, domain, current, loaded, target, target_loaded)
         return receipt | {'result': 'ROLLBACK_OK' if args.rollback_last else 'APPLY_OK',
                           'changed': True, 'active': target_loaded, 'source_sha': target['source_sha']}
 
 
-def stop_generation(generation, domain, label):
-    # Hold the same lease admission uses while shutting down the managed service.
-    env = gateway_env(Path(generation['env']), generation['port'])
-    store = Path(env['A3_JOB_STORE_DIR'])
-    fd = os.open(store / '.active.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, 'rb') as lock:
-        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-            raise ValueError('Invalid job lease')
+def managed_store(generation):
+    if 'job_store' not in generation:
+        raise ValueError('Legacy LaunchAgent has no verified job-store binding; migrate it offline')
+    return generation['job_store']
+
+
+def replace_generation(unit, mark, previous, domain, current, loaded, target, target_loaded):
+    service = domain + '/' + unit.stem
+    installing = registered = False
+    try:
+        if loaded:
+            stop_generation(service, current['port'])
+        installing = True
+        install_generation(unit, mark, target)
+        if target_loaded:
+            bootstrap(domain, unit)
+            registered = True
+            wait_ready(service, target['port'])
+        if current:
+            atomic_write(previous, json.dumps(current | {'active': loaded}).encode())
+    except BaseException as failure:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError('Gateway queue is busy') from None
-        if any(json.loads(item.read_bytes())['status'] in {'queued', 'running'}
-               for item in store.glob('*JOB-*.json') if not item.is_symlink()):
-            raise ValueError('Gateway queue is not drained')
-        service = domain + '/' + label
-        result = launchd('bootout', service)
-        if result.returncode:
-            raise RuntimeError(f'Could not boot out managed LaunchAgent (exit {result.returncode})')
-        for _ in range(24):
-            if launchd('print', service).returncode == 113:
-                with socket.socket() as probe:
-                    # Uvicorn also uses SO_REUSEADDR. A closed HTTP connection
-                    # may remain in TIME_WAIT after the listener has exited.
-                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    try:
-                        probe.bind(('127.0.0.1', generation['port']))
-                    except OSError:
-                        pass
-                    else:
-                        return
-            time.sleep(.2)
-        raise RuntimeError('Managed LaunchAgent did not release the label and listener')
+            if installing:
+                if registered and ownership(unit, mark, domain)[1]:
+                    stop_generation(service, target['port'])
+                elif launchd('print', service).returncode != 113:
+                    raise RuntimeError('LaunchAgent registration state is ambiguous')
+                if current:
+                    install_generation(unit, mark, current)
+                else:
+                    unit.unlink(missing_ok=True)
+                    mark.unlink(missing_ok=True)
+            if loaded:
+                if not ownership(unit, mark, domain)[1]:
+                    wait_stopped(service, current['port'])
+                    bootstrap(domain, unit)
+                wait_ready(service, current['port'])
+        except BaseException as recovery:
+            # Keep the last known good definition available even when launchd
+            # cannot be safely brought back by this transaction.
+            message = (f'LaunchAgent update failed ({failure_label(failure)}); '
+                       f'previous generation recovery failed ({failure_label(recovery)})')
+            if current:
+                try:
+                    atomic_write(mark.with_suffix('.recovery.json'),
+                                 json.dumps(current | {'active': loaded}).encode())
+                except OSError:
+                    message += '; recovery definition could not be saved'
+            raise RecoveryFailed(message) from None
+        raise
+
+
+def failure_label(error):
+    return str(error) if isinstance(error, RuntimeError) else type(error).__name__
+
+
+def stop_generation(service, port):
+    result = launchd('bootout', service)
+    if result.returncode:
+        raise RuntimeError(f'Could not boot out managed LaunchAgent (exit {result.returncode})')
+    wait_stopped(service, port)
+
+
+def wait_stopped(service, port):
+    for _ in range(24):
+        if launchd('print', service).returncode == 113:
+            with socket.socket() as probe:
+                # Closed HTTP connections can remain in TIME_WAIT.
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    probe.bind(('127.0.0.1', port))
+                except OSError:
+                    pass
+                else:
+                    return
+        time.sleep(.2)
+    raise RuntimeError('Managed LaunchAgent did not release the label and listener')
 
 
 def ownership(unit, mark, domain):
@@ -287,7 +342,10 @@ def valid_generation(target):
                              (release / 'requirements-mcp.lock').read_text(), re.M))
     if arch != platform.machine() or not locked or installed != locked:
         raise ValueError('Release dependency versions or interpreter architecture differ from the lock')
-    gateway_env(Path(target['env']), target['port'])
+    store = job_store_identity(gateway_env(Path(target['env']), target['port']))
+    if target.get('job_store', store) != store:
+        raise ValueError('Gateway environment differs from the managed job store')
+    return store
 
 
 def inspect_plan(args, python_literal, unit, mark, domain):
@@ -300,14 +358,16 @@ def inspect_plan(args, python_literal, unit, mark, domain):
     current, loaded = ownership(unit, mark, domain)
     target = {'source_sha': args.source_sha, 'release': str(release), 'python': python_literal,
               'env': str(env), 'port': args.port, 'unit': str(unit)}
-    valid_generation(target)
+    target['job_store'] = valid_generation(target)
+    if loaded and managed_store(current) != target['job_store']:
+        raise ValueError('An active LaunchAgent cannot change its job store')
     if not (loaded and current['port'] == args.port):
         with socket.socket() as checker:
             checker.bind(('127.0.0.1', args.port))
     runner = str(release / 'scripts/install_aee_gateway_launchd.py')
     target['definition'] = plistlib.dumps({
         'Label': unit.stem, 'ProgramArguments': [python_literal, '-E', '-s', '-B',
-            runner, 'run', str(env), str(args.port), str(release)],
+            runner, 'run', str(env), str(args.port), str(release), json.dumps(target['job_store'])],
         'WorkingDirectory': str(release), 'RunAtLoad': bool(args.enable or args.start or loaded),
         'KeepAlive': bool(args.enable or args.start or loaded), 'ThrottleInterval': 10, 'Umask': 0o077,
         'StandardOutPath': str(mark.with_suffix('.stdout.log')),
@@ -327,12 +387,14 @@ def install_generation(unit, mark, target):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 5 or sys.argv[1] != 'run':
+    if len(sys.argv) not in (5, 6) or sys.argv[1] != 'run':
         sys.exit('Use install-aee-gateway.sh for LaunchAgent management')
-    _, _, env_path, port_number, release_dir = sys.argv
+    _, _, env_path, port_number, release_dir, *binding = sys.argv
     sys.path.insert(0, release_dir)
     try:
         config = gateway_env(Path(env_path), int(port_number))
+        if binding and job_store_identity(config) != json.loads(binding[0]):
+            raise ValueError('Gateway environment differs from the managed job store')
     except (OSError, ValueError):
         sys.exit('Private gateway environment failed startup validation')
     env = {key: os.environ[key] for key in ('HOME', 'USER', 'LOGNAME', 'PATH', 'TMPDIR')

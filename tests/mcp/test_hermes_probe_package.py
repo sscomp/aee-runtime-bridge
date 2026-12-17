@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from aee.mcp_runtime.hermes_probe import pinned_package
+from aee.mcp_runtime import job_adapters
 from aee.mcp_runtime.job_adapters import _hermes_probe, resolve_adapter, verify_autonomous_capabilities
 from aee.mcp_runtime.process import Limits
 from aee.mcp_runtime.store import JobError
@@ -28,7 +29,7 @@ class HermesProbePackage(unittest.TestCase):
         # The small driver is a deterministic stand-in for the provisioned
         # interpreter. The real interpreter still runs the fixture process.
         interpreter = self.package / 'bin/python'
-        interpreter.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        interpreter.write_text(f'#!/bin/sh\nexec "{sys._base_executable}" "$@"\n')
         interpreter.chmod(0o700)
         (self.package / 'pyvenv.cfg').write_text('include-system-site-packages = false\n')
         self.entry = self.package / 'bin/hermes'
@@ -134,6 +135,75 @@ class HermesProbePackage(unittest.TestCase):
         with patch.dict(os.environ, {'A3_ADAPTER_HERMES_BIN': shutil.which('true')}):
             with self.assertRaisesRegex(JobError, 'differs from the pinned entrypoint'):
                 resolve_adapter('hermes')
+
+    def test_valid_manifest_cannot_attest_to_a_different_executable(self):
+        other = self.root / 'other-hermes'
+        other.write_bytes(self.entry.read_bytes())
+        with patch.object(job_adapters, 'run_bounded') as spawn:
+            with self.assertRaisesRegex(JobError, 'differs from the pinned entrypoint'):
+                _hermes_probe([str(other), '--version'], Limits(timeout=3))
+            spawn.assert_not_called()
+
+    def test_pinned_wrapper_probe_refuses_a_removed_manifest(self):
+        for name in ('AEE_HERMES_PROBE_MANIFEST', 'AEE_HERMES_PROBE_MANIFEST_SHA256'):
+            os.environ.pop(name)
+        prefix = [sys._base_executable, '-I', '-B', str(job_adapters._HERMES_WRAPPER)]
+        with patch.object(job_adapters, 'run_bounded') as spawn:
+            with self.assertRaisesRegex(JobError, 'differs from the pinned interpreter'):
+                _hermes_probe([*prefix, '--help'], Limits(timeout=3), selected=str(self.entry))
+            spawn.assert_not_called()
+
+    def test_worker_rejects_manifest_change_during_capability_check(self):
+        spec, executable = resolve_adapter('hermes')
+        execution = {'adapter': job_adapters.adapter_identity('hermes'),
+                     'authorization': {'working_directory': str(self.root)}}
+
+        def change_manifest(*args):
+            self.manifest.write_bytes(self.manifest.read_bytes() + b'\n')
+            os.environ['AEE_HERMES_PROBE_MANIFEST_SHA256'] = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+
+        with patch.object(job_adapters, 'verify_autonomous_capabilities', side_effect=change_manifest), \
+                patch('aee.mcp_runtime.trusted_dispatch.check_execution'), \
+                patch.object(job_adapters, 'run_bounded') as spawn:
+            with self.assertRaisesRegex(JobError, 'provenance changed'):
+                job_adapters._execute_adapter_job(
+                    spec, executable, execution, 'fixture', str(self.root),
+                    limits=Limits(timeout=3), mode='autonomous')
+            spawn.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'native Darwin probe sandbox')
+    def test_probe_reads_only_approved_files_and_cannot_write_or_connect(self):
+        self.env.stop()
+        live = self.root / 'synthetic-live-home'
+        live.mkdir()
+        canary = live / 'profile'
+        canary.write_text('fixture-profile-content')
+        self.entry.write_text(textwrap.dedent(f"""
+            import pathlib, socket
+            canary = pathlib.Path({str(canary)!r})
+            for operation in (canary.read_text, lambda: canary.write_text('tampered'),
+                              lambda: pathlib.Path.home().joinpath('probe').touch()):
+                try:
+                    operation()
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError('probe escaped its file policy')
+            with socket.socket() as client:
+                try:
+                    client.connect(('127.0.0.1', 9))
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError('probe escaped its network policy')
+            print('probe-isolated')
+            """))
+        self.provision()
+        self.addCleanup(self.env.stop)
+        result = _hermes_probe([str(self.entry), '--version'], Limits(timeout=5))
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(result.stdout, b'probe-isolated\n')
+        self.assertEqual(canary.read_text(), 'fixture-profile-content')
 
     def test_nonzero_and_timeout_are_distinguishable(self):
         self.assertEqual(_hermes_probe([str(self.entry), '--unexpected'], Limits(timeout=3)).returncode, 7)

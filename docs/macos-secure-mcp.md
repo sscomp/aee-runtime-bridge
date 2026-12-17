@@ -50,9 +50,17 @@ next time the GUI domain loads a plist from the normal LaunchAgents directory.
 Apply with neither flag writes an inactive definition for an unloaded service.
 An unchanged active installation is idempotent. A managed update keeps a
 previous generation and checks that the process answering `/health` has the
-new label's PID. Before maintaining an active service, drain the queue and
-coordinate admissions with upstream callers. Keep the prior source/venv and
-its private configuration during qualification.
+new label's PID. The definition binds the configured job-store path, device
+and inode at startup. Maintenance acquires the same active lease and checks
+the same sealed records as job admission. Before maintaining an active
+service, drain the queue and coordinate admissions with upstream callers.
+Keep the prior source/venv and its private configuration available for recovery.
+The installer refuses to stop an active legacy definition without a recorded
+store binding. Migrate that definition during a separately controlled offline
+maintenance window. When an update fails, the installer checks whether it can
+safely restore and restart the prior generation. An unsuccessful recovery
+returns `ROLLBACK_FAILED` and preserves the prior definition in a recovery
+receipt when the state directory is writable.
 
 To revert a managed update, run `--rollback-last --profile os-native` with the
 same label, state directory and unit directory. For a fresh installation use
@@ -83,11 +91,12 @@ writable agent workspaces. Launch selects that entrypoint and uses the same
 verified interpreter for probes and native dispatch. Verification hashes opened
 files through directory descriptors, checks file and directory identity around
 reads, and does not cache trust between requests or across subprocess probes.
-The optional
-`A3_ADAPTER_HERMES_BIN` must match it. A bad pin or mutated/incomplete package
-fails closed. Probe runs cannot repair the installation. On Darwin the probe
-child is additionally denied network and writes outside its disposable
-profile. The verified package must itself advertise the supported native
+The optional `A3_ADAPTER_HERMES_BIN` must match the pinned entrypoint. A bad pin
+or mutated/incomplete package fails closed. Darwin probes use a read-only
+disposable profile, allow file contents only from that profile, the selected
+CLI, its verified package and required runtime paths, and deny network and
+file writes. Configure the actual CLI entrypoint for Darwin if a mise shim
+would otherwise consult a live profile. The verified package must advertise the supported native
 JSON event and argument contract. A Hermes tool pair may report its identifier as
 `tool_call_id`, `tool_id` or `id`. If multiple fields are present they must
 agree. Tool results still require explicit successful status and complete pairing.

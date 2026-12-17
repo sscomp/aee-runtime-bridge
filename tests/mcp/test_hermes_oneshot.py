@@ -508,18 +508,22 @@ class HermesOneshot(unittest.TestCase):
     def test_capability_matches_the_command_that_will_run(self, probe):
         help_text = b'--query-file --format --yolo'
         probe.return_value = SimpleNamespace(returncode=0, stdout=help_text)
-        verify_autonomous_capabilities('hermes', '/fixture/bin/hermes-aee')
-        with self.assertRaises(JobError) as error:
-            verify_autonomous_capabilities('hermes', '/fixture/bin/hermes')
-        self.assertEqual(error.exception.code, 'ADAPTER_UNSUPPORTED')
-        probe.return_value.stdout += b' --toolsets'
-        verify_autonomous_capabilities('hermes', '/fixture/bin/hermes')
+        with tempfile.TemporaryDirectory() as temp:
+            wrapper, native = Path(temp) / 'hermes-aee', Path(temp) / 'hermes'
+            wrapper.touch()
+            native.touch()
+            verify_autonomous_capabilities('hermes', str(wrapper))
+            with self.assertRaises(JobError) as error:
+                verify_autonomous_capabilities('hermes', str(native))
+            self.assertEqual(error.exception.code, 'ADAPTER_UNSUPPORTED')
+            probe.return_value.stdout += b' --toolsets'
+            verify_autonomous_capabilities('hermes', str(native))
 
 
     @patch('aee.mcp_runtime.job_adapters.resolve_adapter')
     @patch('aee.mcp_runtime.job_adapters.run_bounded')
     def test_help_is_flag_discovery_only_and_ignores_lookalikes(self, probe, resolve):
-        executable = '/fixture/bin/hermes'
+        executable = sys._base_executable
         resolve.return_value = (adapter_specs()['hermes'], executable)
         probe.return_value = SimpleNamespace(returncode=0, stdout=b'--query-file --format --toolsets --yolo-extra')
         self.assertFalse(autonomous_capability('hermes')['autonomous_supported'])
