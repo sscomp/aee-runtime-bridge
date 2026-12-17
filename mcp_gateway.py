@@ -59,8 +59,8 @@ try:
 except Exception:
     AEE_PRODUCT_VERSION = "unknown"
 
-RESTRICTED_TOOLS = frozenset({"aee_status", "aee_agents", "aee_dispatch", "aee_job_cancel",
-                              "aee_job_status", "aee_job_result"})
+from aee.mcp_runtime.runtime import RESTRICTED_TOOLS
+
 AEE_MCP_SURFACE = os.getenv("AEE_MCP_SURFACE", "restricted" if AEE_MCP_PORT == 8791 else "local")
 if AEE_MCP_SURFACE not in {"local", "restricted"}:
     raise ValueError("Invalid MCP surface configuration")
@@ -394,6 +394,8 @@ def discover_agent(name: str) -> Dict[str, Any]:
     candidates = _AGENT_COMMANDS.get(name, [])
     if name == "codex":
         try:
+            if sys.platform == 'darwin':
+                raise _JobError('AGENT_UNAVAILABLE', 'Broker identity requires Linux ELF')
             identity = resolve_codex(A3_CODEX_BIN)
             return {"agent": name, "installed": True, "available": True,
                     "executable": identity.executable, "version": identity.version,
@@ -480,6 +482,14 @@ def discover_agents() -> List[Dict[str, Any]]:
             entry["dispatch_modes"] = (["read_only"] if entry["dispatchable"] else [])
             if entry.get('installed') and spec.write_enforcement != "UNSUPPORTED":
                 entry["dispatch_modes"].append("write")
+            if spec.name == 'codex' and sys.platform == 'darwin':
+                try:
+                    manifest_configured = deployment_policy() is not None
+                except _JobError:
+                    manifest_configured = True
+                if manifest_configured:
+                    entry["dispatch_modes"].clear()
+                    entry["reason"] = "AGENT_UNAVAILABLE"
             if capability["autonomous_supported"]:
                 entry["dispatch_modes"].append("autonomous")
             entry["dispatchable"] = bool(entry["dispatch_modes"])
@@ -1163,6 +1173,8 @@ def dispatch_job(
             "dispatch write jobs to the adapter registry instead",
         )
     if production_codex:
+        if sys.platform == 'darwin':
+            raise _JobError('AGENT_UNAVAILABLE', 'The approved Codex broker requires Linux ELF and containment')
         profile = select_profile(A3_EXECUTION_PROFILE if execution_profile is None else execution_profile,
                                  model, reasoning_effort)
         read_manifest(A3_WORKSPACE_MANIFEST)

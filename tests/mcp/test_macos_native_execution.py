@@ -74,6 +74,38 @@ class MacOSExecution(unittest.TestCase):
                 parent.stdout.close()
                 parent.stderr.close()
 
+    def test_guard_refuses_escaped_descendant_guarantee_before_spawn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / 'child-started'
+            result = subprocess.run(
+                [sys.executable, str(GUARD), str(os.getpid()), '--reap-descendants',
+                 sys.executable, '-c', f'from pathlib import Path; Path({str(marker)!r}).touch()'],
+                start_new_session=True, capture_output=True, timeout=3)
+            self.assertEqual(result.returncode, 125)
+            self.assertFalse(marker.exists())
+
+    def test_process_group_limit_with_a_self_expiring_detached_child(self):
+        from aee.mcp_runtime.process import Limits, run_bounded
+        from aee.mcp_runtime.store import JobError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            parent_marker = scratch / 'group-survived'
+            detached_marker = scratch / 'detached-survived'
+            child = ("import os, time; from pathlib import Path; "
+                     f"os.setsid(); time.sleep(.7); Path({str(detached_marker)!r}).touch()")
+            parent = ("import subprocess, sys, time; from pathlib import Path; "
+                      f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
+                      f"time.sleep(.8); Path({str(parent_marker)!r}).touch()")
+            with self.assertRaises(JobError) as caught:
+                run_bounded([sys.executable, '-c', parent], env={}, limits=Limits(timeout=.30))
+            self.assertEqual(caught.exception.code, 'EXECUTION_TIMEOUT')
+            deadline = time.monotonic() + 3
+            while not detached_marker.exists() and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertTrue(detached_marker.exists())
+            self.assertFalse(parent_marker.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

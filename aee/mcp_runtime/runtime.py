@@ -10,6 +10,9 @@ from .resource_policy import resource_record, verify_current_containment
 from .sandbox_policy import sandbox_record, FAILURE_REVISION
 
 
+RESTRICTED_TOOLS = frozenset({"aee_status", "aee_agents", "aee_dispatch", "aee_job_cancel",
+                              "aee_job_status", "aee_job_result"})
+
 def deployment_policy(path=None):
     name = path or os.getenv("AEE_RUNTIME_MANIFEST")
     if not name:
