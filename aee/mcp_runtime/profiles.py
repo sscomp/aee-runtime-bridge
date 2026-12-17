@@ -10,6 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .process import Limits, run_bounded
+from .registry import registry_checkpoint
 from .sandbox import sandbox_command
 from .store import JobError
 
@@ -55,6 +56,7 @@ def executable_digest(path):
         stream.seek(0)
         total = 0
         for chunk in iter(lambda: stream.read(256 * 1024), b""):
+            registry_checkpoint()
             total += len(chunk)
             if total > 512 * 1024**2:
                 raise JobError("AGENT_UNAVAILABLE", "Executor binary exceeds supported size")

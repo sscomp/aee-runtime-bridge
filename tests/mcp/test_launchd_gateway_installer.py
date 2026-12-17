@@ -218,3 +218,19 @@ class LaunchdInstaller(unittest.TestCase):
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 2, result.stderr.decode())
         self.assertEqual(list(self.root.rglob('*.pyc')), [])
+
+    def test_interpreter_tamper_is_rejected_before_running_it(self):
+        release = self.root / 'release'
+        python = release / '.venv/bin/python'
+        python.parent.mkdir(parents=True)
+        (python.parent.parent / 'pyvenv.cfg').write_text('fixture venv\n')
+        python.write_text('prior interpreter')
+        target = {'release': str(release), 'python': str(python), 'source_sha': 'a' * 40,
+                  'interpreter': launchd.interpreter_identity(python)}
+        python.write_text('replacement interpreter')
+        with patch.object(launchd, 'command', side_effect=[
+                subprocess.CompletedProcess([], 0, target['source_sha']),
+                subprocess.CompletedProcess([], 0, '')]) as invoke:
+            with self.assertRaisesRegex(ValueError, 'interpreter differs'):
+                launchd.valid_generation(target)
+            self.assertTrue(all(call.args[0] == '/usr/bin/git' for call in invoke.call_args_list))

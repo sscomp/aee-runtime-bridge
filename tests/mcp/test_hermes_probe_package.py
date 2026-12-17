@@ -77,6 +77,14 @@ class HermesProbePackage(unittest.TestCase):
         with self.assertRaisesRegex(JobError, 'closure missing or invalid'):
             resolve_adapter('hermes')
 
+    def test_writable_nonsticky_ancestor_is_not_trusted(self):
+        self.root.chmod(0o770)
+        try:
+            with self.assertRaisesRegex(JobError, 'closure missing or invalid'):
+                resolve_adapter('hermes')
+        finally:
+            self.root.chmod(0o700)
+
     def test_path_replacement_during_hash_does_not_pass(self):
         original = hashlib.file_digest
         replacement = self.root / 'replacement'

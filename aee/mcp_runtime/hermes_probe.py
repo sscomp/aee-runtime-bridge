@@ -9,6 +9,7 @@ import stat
 import sys
 from typing import NamedTuple
 
+from .registry import registry_checkpoint
 from .store import JobError
 
 
@@ -27,6 +28,7 @@ def _stamp(info):
 
 
 def _verified_file(path, owners, *, directory=None, limit, read=False):
+    expiry = registry_checkpoint()
     info = os.stat(path, dir_fd=directory, follow_symlinks=False)
     if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
             or info.st_uid not in owners or info.st_size > limit):
@@ -36,7 +38,17 @@ def _verified_file(path, owners, *, directory=None, limit, read=False):
     with os.fdopen(fd, 'rb') as stream:
         if _stamp(os.fstat(stream.fileno())) != before:
             raise ValueError('package file replaced before verification')
-        value = stream.read(limit + 1) if read else hashlib.file_digest(stream, 'sha256').hexdigest()
+        if read:
+            value = stream.read(limit + 1)
+        elif expiry is None:
+            value = hashlib.file_digest(stream, 'sha256').hexdigest()
+        else:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(256 * 1024), b''):
+                registry_checkpoint()
+                digest.update(chunk)
+            value = digest.hexdigest()
+        registry_checkpoint()
         if (_stamp(os.fstat(stream.fileno())) != before
                 or _stamp(os.stat(path, dir_fd=directory, follow_symlinks=False)) != before):
             raise ValueError('package file changed during verification')
@@ -52,6 +64,18 @@ def _directory_stamp(info, owners):
     return _stamp(info)
 
 
+def _ancestry(path, owners):
+    ancestry = []
+    for parent in path.parents:
+        registry_checkpoint()
+        info = parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners
+                or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+            raise ValueError('untrusted Hermes package ancestor')
+        ancestry.append((info.st_dev, info.st_ino, info.st_uid, info.st_mode))
+    return ancestry
+
+
 def _verify_inventory(root, files, owners):
     observed = set()
     config = None
@@ -61,9 +85,11 @@ def _verify_inventory(root, files, owners):
     try:
         directories = {'.': _directory_stamp(os.fstat(root_fd), owners)}
         for parent, dirs, names, fd in os.fwalk('.', dir_fd=root_fd, onerror=_walk_error):
+            registry_checkpoint()
             if _directory_stamp(os.fstat(fd), owners) != directories[parent]:
                 raise ValueError('package directory changed during verification')
             for name in dirs:
+                registry_checkpoint()
                 rel = os.path.join(parent, name)
                 directories[rel] = _directory_stamp(os.stat(name, dir_fd=fd, follow_symlinks=False), owners)
             for name in names:
@@ -80,6 +106,7 @@ def _verify_inventory(root, files, owners):
                     raise ValueError('package file mismatch')
                 observed.add(relative)
         for relative, expected in directories.items():
+            registry_checkpoint()
             if _stamp(os.stat(relative, dir_fd=root_fd, follow_symlinks=False)) != expected:
                 raise ValueError('package directory changed during verification')
         if root.resolve(strict=True) != root or _stamp(root.lstat()) != directories['.']:
@@ -102,6 +129,7 @@ def pinned_package(executable=None):
         manifest = Path(path or '')
         if not manifest.is_absolute() or manifest.resolve(strict=True) != manifest:
             raise ValueError('invalid manifest')
+        manifest_ancestry = _ancestry(manifest, owners)
         data = _verified_file(manifest, owners, limit=2 * 1024 * 1024, read=True)
         if manifest.resolve(strict=True) != manifest or hashlib.sha256(data).hexdigest() != pin:
             raise ValueError('manifest digest mismatch')
@@ -111,10 +139,14 @@ def pinned_package(executable=None):
             raise ValueError('invalid package root')
         if manifest.is_relative_to(root):
             raise ValueError('manifest must live outside the package')
+        package_ancestry = _ancestry(root, owners)
         files = data['files']
         if not isinstance(files, dict) or not (1 <= len(files) <= 10000):
             raise ValueError('invalid file inventory')
         config = _verify_inventory(root, files, owners)
+        if (_ancestry(manifest, owners) != manifest_ancestry
+                or _ancestry(root, owners) != package_ancestry):
+            raise ValueError('Hermes package ancestry changed during verification')
         interpreter, entrypoint = data['python'], data['entrypoint']
         if (interpreter not in files or entrypoint not in files
                 or Path(interpreter).parent != Path('bin') or Path(entrypoint).parent != Path('bin')

@@ -436,19 +436,18 @@ def discover_agent(name: str) -> Dict[str, Any]:
         }
     version: Optional[str] = None
     try:
-        proc = subprocess.run(
-            [exe, "--version"],
-            capture_output=True, text=True, timeout=20,
+        proc = run_probe(
+            [exe, "--version"], limits=Limits(timeout=20, stdout_bytes=4096, stderr_bytes=4096),
             env={
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": os.environ.get("HOME", str(Path.home())),
             },
         )
-        raw = (proc.stdout or proc.stderr or "").strip()
+        raw = (proc.stdout or proc.stderr).decode(errors="replace").strip()
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         version = lines[0] if lines else None
         version = version[:200] if version else None
-    except Exception as exc:
+    except (OSError, _JobError) as exc:
         version = f"error: {type(exc).__name__}"
     return {
         "agent": name,
@@ -470,8 +469,12 @@ def discover_agents() -> List[Dict[str, Any]]:
     agents registered (or removed) in job_adapters appear/disappear here
     automatically.
     """
-    agents = [discover_agent(n) for n in sorted(adapter_specs())]
+    agents = []
+    for name in sorted(adapter_specs()):
+        registry_checkpoint()
+        agents.append(discover_agent(name))
     for entry in agents:
+        registry_checkpoint()
         spec = adapter_specs().get(entry.get("agent"))
         if spec is not None:
             entry["read_only_enforcement"] = spec.read_only_enforcement
@@ -743,7 +746,8 @@ JOB_STORE = JobStore(A3_JOB_STORE_DIR)
 
 from aee.mcp_runtime.result_contract import validate_success
 from aee.mcp_runtime.executor import execute_codex
-from aee.mcp_runtime.process import Limits
+from aee.mcp_runtime.process import Limits, run_bounded as run_probe
+from aee.mcp_runtime.registry import RegistryRequestError, bounded_registry, registry_checkpoint
 from aee.mcp_runtime.budget import ExecutionBudget, BudgetPolicy
 from aee.mcp_runtime.spool import SpoolStore
 from aee.mcp_runtime.profiles import (
@@ -1355,8 +1359,11 @@ async def aee_agents() -> str:
     added to or removed from it appear/disappear here automatically.
     Read-only discovery — this tool never modifies agent configuration.
     """
-    agents = await asyncio.to_thread(discover_agents)
-    return json.dumps({"agents": redact_obj(agents)}, ensure_ascii=False)
+    try:
+        return await bounded_registry(
+            lambda: json.dumps({"agents": redact_obj(discover_agents())}, ensure_ascii=False))
+    except RegistryRequestError as error:
+        return json.dumps({"ok": False, "error_code": error.code, "agents": []})
 
 
 @mcp.tool()

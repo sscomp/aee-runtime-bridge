@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .process import Limits, run_bounded, run_streamed, supports_descendant_reaping
+from .registry import registry_checkpoint
 from .event_stream import EventParser
 from .hermes_probe import darwin_probe_profile, pinned_package
 from .store import AGENT_NAMES, JobError, output_limit_context
@@ -408,6 +409,7 @@ def _sha256(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(65536), b""):
+            registry_checkpoint()
             digest.update(block)
     return digest.hexdigest()
 
@@ -651,6 +653,8 @@ def _check_hermes_runtime(prefix, *, selected=None):
 
 
 def _hermes_launch(executable):
+    if Path(executable).name == _HERMES_WRAPPER_NAME and not supports_descendant_reaping():
+        raise JobError('ADAPTER_UNSUPPORTED', 'Hermes wrapper requires Linux descendant cleanup')
     help_text = _hermes_help([executable], 'chat')
     required = _AUTONOMOUS_FLAGS['hermes']
     if Path(executable).name == _HERMES_WRAPPER_NAME:

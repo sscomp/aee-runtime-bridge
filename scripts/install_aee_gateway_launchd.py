@@ -89,6 +89,18 @@ def job_store_identity(config):
     return {'root': str(store), 'device': info.st_dev, 'inode': info.st_ino}
 
 
+def configuration_identity(path):
+    info = path.lstat()
+    if path.resolve(strict=True) != path or not stat.S_ISREG(info.st_mode):
+        raise ValueError('Use a canonical regular gateway environment file')
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def interpreter_identity(python):
+    return {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in (
+        ('executable', python.resolve(strict=True)), ('pyvenv_cfg', python.parent.parent / 'pyvenv.cfg'))}
+
+
 def atomic_write(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         scratch = Path(handle.name)
@@ -121,13 +133,13 @@ def bootstrap(domain, unit):
         raise RuntimeError('LaunchAgent bootstrap failed after bounded retry')
 
 
-def wait_ready(service, port):
+def wait_ready(service, port, unit):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(35):
         report = launchd('print', service)
         pid = re.search(r'^\s*pid = (\d+)\s*$', report.stdout, re.M)
         try:
-            if not report.returncode and pid:
+            if not report.returncode and pid and service_path_matches(report, unit):
                 with opener.open(f'http://127.0.0.1:{port}/health', timeout=1) as response:
                     health = json.load(response)
                     if isinstance(health, dict) and health.get('pid') == int(pid[1]):
@@ -179,6 +191,9 @@ def _deployment(args, python_literal):
     previous = state / (label + '.previous.json')
     receipt = {'platform': 'darwin', 'architecture': platform.machine(),
                'manager': domain, 'label': label, 'unit': str(unit), 'state_dir': str(state)}
+    attestation = getattr(args, 'legacy_store_identity', None)
+    if attestation and args.uninstall:
+        raise ValueError('Legacy store attestation is for migration or rollback')
     changing = args.apply or args.rollback_last or args.uninstall
     if not changing:
         return receipt | inspect_plan(args, python_literal, unit, mark, domain)
@@ -187,9 +202,12 @@ def _deployment(args, python_literal):
         fcntl.flock(lock, fcntl.LOCK_EX)
         current, loaded = ownership(unit, mark, domain)
         service = domain + '/' + label
+        offline_store = None
         if args.uninstall:
             if loaded:
                 with maintenance_lease(**managed_store(current)):
+                    if ownership(unit, mark, domain) != (current, True):
+                        raise ValueError('Managed LaunchAgent changed before maintenance')
                     stop_generation(service, current['port'])
             unit.unlink(missing_ok=True)
             mark.unlink(missing_ok=True)
@@ -200,26 +218,47 @@ def _deployment(args, python_literal):
             target = json.loads(private_file(previous))
             if target['unit'] != str(unit):
                 raise ValueError('Rollback generation belongs to another LaunchAgent')
-            valid_generation(target)
-            managed_store(target)
-            target_loaded = target['active']
+            if 'job_store' in target:
+                if attestation:
+                    raise ValueError('Legacy store attestation requires an offline legacy generation')
+                valid_generation(target)
+                target_loaded = target['active']
+            else:
+                offline_store = legacy_store_attestation(target, loaded, attestation)
+                if target.get('legacy_store_attestation') != offline_store:
+                    raise ValueError('Rollback lacks a matching offline legacy migration receipt')
+                if not current or managed_store(current) != offline_store:
+                    raise ValueError('Legacy rollback job store differs from the current generation')
+                target_loaded = False
         else:
             plan = inspect_plan(args, python_literal, unit, mark, domain)
             target = plan.pop('generation')
             target_loaded = loaded or args.start
+            if current and 'job_store' not in current:
+                offline_store = legacy_store_attestation(current, loaded, attestation)
+                if managed_store(target) != offline_store:
+                    raise ValueError('Migration target differs from the attested legacy job store')
             if current and current['definition'] == target['definition'] and loaded == target_loaded:
                 return receipt | plan | {'result': 'APPLY_OK', 'changed': False, 'active': loaded}
-        store = managed_store(target)
+            if attestation and offline_store is None:
+                raise ValueError('Legacy store attestation requires an offline legacy generation')
+        store = offline_store or managed_store(target)
         if loaded:
             if managed_store(current) != store:
                 raise ValueError('An active LaunchAgent cannot change its job store')
             valid_generation(current)
-        lease = (maintenance_lease(**store, create=not loaded)
-                 if loaded or target_loaded else nullcontext())
+        lease = (maintenance_lease(**store, create=not loaded and offline_store is None)
+                 if loaded or target_loaded or offline_store else nullcontext())
         with lease:
-            replace_generation(unit, mark, previous, domain, current, loaded, target, target_loaded)
+            if ownership(unit, mark, domain) != (current, loaded):
+                raise ValueError('Managed LaunchAgent changed before maintenance')
+            if offline_store:
+                wait_stopped(service, current['port'])
+            replace_generation(unit, mark, previous, domain, current, loaded, target, target_loaded,
+                               legacy_store=offline_store)
         return receipt | {'result': 'ROLLBACK_OK' if args.rollback_last else 'APPLY_OK',
-                          'changed': True, 'active': target_loaded, 'source_sha': target['source_sha']}
+                          'changed': True, 'active': target_loaded, 'source_sha': target['source_sha'],
+                          'offline_legacy_transition': offline_store is not None}
 
 
 def managed_store(generation):
@@ -228,7 +267,19 @@ def managed_store(generation):
     return generation['job_store']
 
 
-def replace_generation(unit, mark, previous, domain, current, loaded, target, target_loaded):
+def legacy_store_attestation(generation, loaded, attestation):
+    if loaded or not attestation:
+        raise ValueError('Legacy LaunchAgent has no verified job-store binding; migrate it offline')
+    reported = json.loads(attestation)
+    if (not isinstance(reported, dict) or set(reported) != {'root', 'device', 'inode'}
+            or not isinstance(reported['root'], str) or type(reported['device']) is not int
+            or type(reported['inode']) is not int or reported != valid_generation(generation)):
+        raise ValueError('Legacy job store does not match the independently recorded identity')
+    return reported
+
+
+def replace_generation(unit, mark, previous, domain, current, loaded, target, target_loaded,
+                       *, legacy_store=None):
     service = domain + '/' + unit.stem
     installing = registered = False
     try:
@@ -239,9 +290,12 @@ def replace_generation(unit, mark, previous, domain, current, loaded, target, ta
         if target_loaded:
             bootstrap(domain, unit)
             registered = True
-            wait_ready(service, target['port'])
+            wait_ready(service, target['port'], unit)
         if current:
-            atomic_write(previous, json.dumps(current | {'active': loaded}).encode())
+            rollback = current | {'active': loaded}
+            if legacy_store is not None and 'job_store' not in current:
+                rollback['legacy_store_attestation'] = legacy_store
+            atomic_write(previous, json.dumps(rollback).encode())
     except BaseException as failure:
         try:
             if installing:
@@ -258,7 +312,7 @@ def replace_generation(unit, mark, previous, domain, current, loaded, target, ta
                 if not ownership(unit, mark, domain)[1]:
                     wait_stopped(service, current['port'])
                     bootstrap(domain, unit)
-                wait_ready(service, current['port'])
+                wait_ready(service, current['port'], unit)
         except BaseException as recovery:
             # Keep the last known good definition available even when launchd
             # cannot be safely brought back by this transaction.
@@ -315,15 +369,20 @@ def ownership(unit, mark, domain):
         raise ValueError('LaunchAgent definition drift; refusing to modify it')
     if loaded:
         detail = launchd('print', domain + '/' + unit.stem)
-        if not re.search(r'^\s*path = ' + re.escape(str(unit)) + r'\s*$', detail.stdout, re.M):
+        if detail.returncode or not service_path_matches(detail, unit):
             raise ValueError('Loaded LaunchAgent does not match the managed unit path')
     return current, loaded
 
 
+def service_path_matches(report, unit):
+    return re.search(r'^\s*path = ' + re.escape(str(unit)) + r'\s*$', report.stdout, re.M)
+
+
 def valid_generation(target):
     release = Path(target['release'])
-    head = command('/usr/bin/git', '-C', str(release), 'rev-parse', 'HEAD')
-    status = command('/usr/bin/git', '-C', str(release), 'status', '--porcelain')
+    git = ('/usr/bin/git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', str(release))
+    head = command(*git, 'rev-parse', 'HEAD')
+    status = command(*git, 'status', '--porcelain')
     if (head.returncode or head.stdout.strip() != target['source_sha'] or status.returncode
             or status.stdout):
         raise ValueError('Release must be a clean checkout at the explicit source SHA')
@@ -331,6 +390,8 @@ def valid_generation(target):
     if (python.parent.parent != release / '.venv' or not python.is_file()
             or not (release / '.venv/pyvenv.cfg').is_file()):
         raise ValueError('Use the release-local venv interpreter')
+    if 'interpreter' in target and target['interpreter'] != interpreter_identity(python):
+        raise ValueError('Gateway interpreter differs from the managed generation')
     inventory = ('import importlib.metadata as m, json, platform; '
                  'print(json.dumps([platform.machine(), '
                  '{d.metadata["Name"].lower().replace("_", "-"): d.version for d in m.distributions()}]))')
@@ -342,9 +403,13 @@ def valid_generation(target):
                              (release / 'requirements-mcp.lock').read_text(), re.M))
     if arch != platform.machine() or not locked or installed != locked:
         raise ValueError('Release dependency versions or interpreter architecture differ from the lock')
-    store = job_store_identity(gateway_env(Path(target['env']), target['port']))
+    env = Path(target['env'])
+    before = configuration_identity(env)
+    store = job_store_identity(gateway_env(env, target['port']))
     if target.get('job_store', store) != store:
         raise ValueError('Gateway environment differs from the managed job store')
+    if before != configuration_identity(env) or before != target.get('configuration', before):
+        raise ValueError('Gateway configuration changed since generation validation')
     return store
 
 
@@ -357,17 +422,21 @@ def inspect_plan(args, python_literal, unit, mark, domain):
         raise ValueError('Gateway environment must live outside the release')
     current, loaded = ownership(unit, mark, domain)
     target = {'source_sha': args.source_sha, 'release': str(release), 'python': python_literal,
-              'env': str(env), 'port': args.port, 'unit': str(unit)}
+              'env': str(env), 'port': args.port, 'unit': str(unit),
+              'configuration': configuration_identity(env), 'interpreter': interpreter_identity(Path(python_literal))}
     target['job_store'] = valid_generation(target)
     if loaded and managed_store(current) != target['job_store']:
         raise ValueError('An active LaunchAgent cannot change its job store')
     if not (loaded and current['port'] == args.port):
         with socket.socket() as checker:
+            # A retired loopback connection may still be in TIME_WAIT.
+            checker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             checker.bind(('127.0.0.1', args.port))
     runner = str(release / 'scripts/install_aee_gateway_launchd.py')
     target['definition'] = plistlib.dumps({
         'Label': unit.stem, 'ProgramArguments': [python_literal, '-E', '-s', '-B',
-            runner, 'run', str(env), str(args.port), str(release), json.dumps(target['job_store'])],
+            runner, 'run', str(env), str(args.port), str(release), json.dumps({
+                key: target[key] for key in ('job_store', 'configuration', 'interpreter')})],
         'WorkingDirectory': str(release), 'RunAtLoad': bool(args.enable or args.start or loaded),
         'KeepAlive': bool(args.enable or args.start or loaded), 'ThrottleInterval': 10, 'Umask': 0o077,
         'StandardOutPath': str(mark.with_suffix('.stdout.log')),
@@ -392,9 +461,18 @@ if __name__ == '__main__':
     _, _, env_path, port_number, release_dir, *binding = sys.argv
     sys.path.insert(0, release_dir)
     try:
-        config = gateway_env(Path(env_path), int(port_number))
-        if binding and job_store_identity(config) != json.loads(binding[0]):
+        env_file = Path(env_path)
+        expected = json.loads(binding[0]) if binding else None
+        if expected and 'job_store' in expected:
+            if configuration_identity(env_file) != expected['configuration']:
+                raise ValueError('Gateway configuration changed since generation validation')
+            if interpreter_identity(Path(sys.executable)) != expected['interpreter']:
+                raise ValueError('Gateway interpreter differs from the managed generation')
+        config = gateway_env(env_file, int(port_number))
+        if expected and job_store_identity(config) != expected.get('job_store', expected):
             raise ValueError('Gateway environment differs from the managed job store')
+        if expected and 'job_store' in expected and configuration_identity(env_file) != expected['configuration']:
+            raise ValueError('Gateway configuration changed during startup')
     except (OSError, ValueError):
         sys.exit('Private gateway environment failed startup validation')
     env = {key: os.environ[key] for key in ('HOME', 'USER', 'LOGNAME', 'PATH', 'TMPDIR')

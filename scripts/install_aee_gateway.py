@@ -695,6 +695,8 @@ def main():
     parser.add_argument('--receipt', help='write receipt JSON to this path')
     parser.add_argument('--launchd-label', help='unique reverse-DNS macOS LaunchAgent label')
     parser.add_argument('--source-sha', help='full SHA of the prepared macOS release checkout')
+    parser.add_argument('--legacy-store-identity',
+                        help='reviewed JSON job-store identity for offline macOS migration or rollback')
     args = parser.parse_args()
     args.unit_mode_user = args.unit_mode == 'user'
 
@@ -720,7 +722,7 @@ def main():
                 code = 2
         print(json.dumps(receipt, indent=1))
         sys.exit(code)
-    if args.launchd_label or args.source_sha:
+    if args.launchd_label or args.source_sha or args.legacy_store_identity:
         parser.error('launchd options require macOS')
 
     if args.rollback_last or args.uninstall:

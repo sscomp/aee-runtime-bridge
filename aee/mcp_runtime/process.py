@@ -9,6 +9,7 @@ import sys
 import time
 from dataclasses import dataclass
 
+from .registry import registry_checkpoint
 from .store import JobError, output_limit_context
 
 
@@ -56,7 +57,7 @@ def run_bounded(argv, *, env, stdin=b"", limits=Limits(), cwd=None, on_start=Non
     if len(stdin) > 32000:
         raise JobError("INVALID_TASK", "Task input exceeds byte limit")
     stdin = stdin_prefix + stdin
-    deadline = time.monotonic() + limits.timeout
+    deadline = registry_checkpoint(time.monotonic() + limits.timeout)
     process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, env=env, cwd=cwd,
                                start_new_session=True, close_fds=True)
@@ -77,6 +78,7 @@ def run_bounded(argv, *, env, stdin=b"", limits=Limits(), cwd=None, on_start=Non
         else:
             process.stdin.close()
         while selector.get_map():
+            registry_checkpoint()
             if cancel_event is not None and cancel_event.is_set():
                 raise JobError('EXECUTION_CANCELLED', 'Executor cancelled by its local owner')
             remaining = deadline - time.monotonic()
@@ -118,6 +120,7 @@ def run_bounded(argv, *, env, stdin=b"", limits=Limits(), cwd=None, on_start=Non
         if remaining <= 0:
             raise JobError("EXECUTION_TIMEOUT", "Executor exceeded runtime limit")
         while True:
+            registry_checkpoint()
             if cancel_event is not None and cancel_event.is_set():
                 raise JobError('EXECUTION_CANCELLED', 'Executor cancelled by its local owner')
             remaining = deadline - time.monotonic()
@@ -141,11 +144,13 @@ def run_bounded(argv, *, env, stdin=b"", limits=Limits(), cwd=None, on_start=Non
         return ProcessResult(code, bytes(output["stdout"]), bytes(output["stderr"]), bytes(tail))
     finally:
         # Also terminate descendants retaining pipes, even after the leader exits.
-        kill_group(process)
-        selector.close()
-        for stream in [process.stdin, process.stdout, process.stderr]:
-            if not stream.closed:
-                stream.close()
+        try:
+            kill_group(process)
+        finally:
+            selector.close()
+            for stream in [process.stdin, process.stdout, process.stderr]:
+                if not stream.closed:
+                    stream.close()
 
 
 def supports_descendant_reaping():

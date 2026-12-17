@@ -504,8 +504,9 @@ class HermesOneshot(unittest.TestCase):
         self.assertEqual(adapter.read_only_enforcement, 'UNSUPPORTED')
         self.assertEqual(adapter.write_enforcement, 'UNSUPPORTED')
 
+    @patch('aee.mcp_runtime.job_adapters.supports_descendant_reaping', return_value=True)
     @patch('aee.mcp_runtime.job_adapters.run_bounded')
-    def test_capability_matches_the_command_that_will_run(self, probe):
+    def test_capability_matches_the_command_that_will_run(self, probe, _reaping):
         help_text = b'--query-file --format --yolo'
         probe.return_value = SimpleNamespace(returncode=0, stdout=help_text)
         with tempfile.TemporaryDirectory() as temp:
