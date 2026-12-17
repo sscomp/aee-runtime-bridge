@@ -233,6 +233,9 @@ def stop_generation(generation, domain, label):
         for _ in range(24):
             if launchd('print', service).returncode == 113:
                 with socket.socket() as probe:
+                    # Uvicorn also uses SO_REUSEADDR. A closed HTTP connection
+                    # may remain in TIME_WAIT after the listener has exited.
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     try:
                         probe.bind(('127.0.0.1', generation['port']))
                     except OSError:
