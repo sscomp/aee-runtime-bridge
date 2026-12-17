@@ -20,7 +20,8 @@ KEYS = frozenset({'type', 'subtype', 'is_error', 'result', 'num_turns', 'item',
                   'text', 'status', 'exit_code', 'message', 'role', 'content',
                   'stopReason', 'errorMessage', 'aborted', 'isError'})
 _HERMES_INCOMPLETE_FLAGS = ('failed', 'partial', 'interrupted', 'truncated')
-_HERMES_KEYS = KEYS | {'tool_id', 'id', *_HERMES_INCOMPLETE_FLAGS}
+_HERMES_TOOL_ID_FIELDS = ('tool_id', 'id', 'tool_call_id')
+_HERMES_KEYS = KEYS | {*_HERMES_TOOL_ID_FIELDS, *_HERMES_INCOMPLETE_FLAGS}
 _HERMES_TOOL_LIMIT = 4096
 _NUMBER = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z')
 
@@ -362,9 +363,10 @@ class EventParser:
         if start or end or event_type in {'text', 'result'}:
             self.progress += 1
         if start or end:
-            tool_id = event.get('tool_id', event.get('id'))
+            identifiers = [event[key] for key in _HERMES_TOOL_ID_FIELDS if key in event]
+            tool_id = identifiers[0] if identifiers else None
             has_id = (isinstance(tool_id, str) and len(tool_id) <= 256 and bool(tool_id.strip())
-                      and event.get('id', tool_id) == tool_id)
+                      and all(value == tool_id for value in identifiers))
             if end:
                 self.tools_completed += 1
                 flags = [event[key] for key in ('is_error', 'isError') if key in event]

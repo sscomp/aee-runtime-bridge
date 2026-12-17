@@ -59,8 +59,8 @@ try:
 except Exception:
     AEE_PRODUCT_VERSION = "unknown"
 
-RESTRICTED_TOOLS = frozenset({"aee_status", "aee_agents", "aee_dispatch", "aee_job_cancel",
-                              "aee_job_status", "aee_job_result"})
+from aee.mcp_runtime.runtime import RESTRICTED_TOOLS
+
 AEE_MCP_SURFACE = os.getenv("AEE_MCP_SURFACE", "restricted" if AEE_MCP_PORT == 8791 else "local")
 if AEE_MCP_SURFACE not in {"local", "restricted"}:
     raise ValueError("Invalid MCP surface configuration")
@@ -394,6 +394,8 @@ def discover_agent(name: str) -> Dict[str, Any]:
     candidates = _AGENT_COMMANDS.get(name, [])
     if name == "codex":
         try:
+            if sys.platform == 'darwin':
+                raise _JobError('AGENT_UNAVAILABLE', 'Broker identity requires Linux ELF')
             identity = resolve_codex(A3_CODEX_BIN)
             return {"agent": name, "installed": True, "available": True,
                     "executable": identity.executable, "version": identity.version,
@@ -434,19 +436,18 @@ def discover_agent(name: str) -> Dict[str, Any]:
         }
     version: Optional[str] = None
     try:
-        proc = subprocess.run(
-            [exe, "--version"],
-            capture_output=True, text=True, timeout=20,
+        proc = run_probe(
+            [exe, "--version"], limits=Limits(timeout=20, stdout_bytes=4096, stderr_bytes=4096),
             env={
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": os.environ.get("HOME", str(Path.home())),
             },
         )
-        raw = (proc.stdout or proc.stderr or "").strip()
+        raw = (proc.stdout or proc.stderr).decode(errors="replace").strip()
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         version = lines[0] if lines else None
         version = version[:200] if version else None
-    except Exception as exc:
+    except (OSError, _JobError) as exc:
         version = f"error: {type(exc).__name__}"
     return {
         "agent": name,
@@ -468,8 +469,12 @@ def discover_agents() -> List[Dict[str, Any]]:
     agents registered (or removed) in job_adapters appear/disappear here
     automatically.
     """
-    agents = [discover_agent(n) for n in sorted(adapter_specs())]
+    agents = []
+    for name in sorted(adapter_specs()):
+        registry_checkpoint()
+        agents.append(discover_agent(name))
     for entry in agents:
+        registry_checkpoint()
         spec = adapter_specs().get(entry.get("agent"))
         if spec is not None:
             entry["read_only_enforcement"] = spec.read_only_enforcement
@@ -480,6 +485,14 @@ def discover_agents() -> List[Dict[str, Any]]:
             entry["dispatch_modes"] = (["read_only"] if entry["dispatchable"] else [])
             if entry.get('installed') and spec.write_enforcement != "UNSUPPORTED":
                 entry["dispatch_modes"].append("write")
+            if spec.name == 'codex' and sys.platform == 'darwin':
+                try:
+                    manifest_configured = deployment_policy() is not None
+                except _JobError:
+                    manifest_configured = True
+                if manifest_configured:
+                    entry["dispatch_modes"].clear()
+                    entry["reason"] = "AGENT_UNAVAILABLE"
             if capability["autonomous_supported"]:
                 entry["dispatch_modes"].append("autonomous")
             entry["dispatchable"] = bool(entry["dispatch_modes"])
@@ -733,7 +746,8 @@ JOB_STORE = JobStore(A3_JOB_STORE_DIR)
 
 from aee.mcp_runtime.result_contract import validate_success
 from aee.mcp_runtime.executor import execute_codex
-from aee.mcp_runtime.process import Limits
+from aee.mcp_runtime.process import Limits, run_bounded as run_probe
+from aee.mcp_runtime.registry import RegistryRequestError, bounded_registry, registry_checkpoint
 from aee.mcp_runtime.budget import ExecutionBudget, BudgetPolicy
 from aee.mcp_runtime.spool import SpoolStore
 from aee.mcp_runtime.profiles import (
@@ -1163,6 +1177,8 @@ def dispatch_job(
             "dispatch write jobs to the adapter registry instead",
         )
     if production_codex:
+        if sys.platform == 'darwin':
+            raise _JobError('AGENT_UNAVAILABLE', 'The approved Codex broker requires Linux ELF and containment')
         profile = select_profile(A3_EXECUTION_PROFILE if execution_profile is None else execution_profile,
                                  model, reasoning_effort)
         read_manifest(A3_WORKSPACE_MANIFEST)
@@ -1343,8 +1359,11 @@ async def aee_agents() -> str:
     added to or removed from it appear/disappear here automatically.
     Read-only discovery — this tool never modifies agent configuration.
     """
-    agents = await asyncio.to_thread(discover_agents)
-    return json.dumps({"agents": redact_obj(agents)}, ensure_ascii=False)
+    try:
+        return await bounded_registry(
+            lambda: json.dumps({"agents": redact_obj(discover_agents())}, ensure_ascii=False))
+    except RegistryRequestError as error:
+        return json.dumps({"ok": False, "error_code": error.code, "agents": []})
 
 
 @mcp.tool()

@@ -19,6 +19,7 @@ import threading
 import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from .result_contract import seal_record, verify_integrity, validate_success
@@ -26,6 +27,7 @@ from .job_identity import JOB_ID as _JOB_ID, validate_job_id_prefix
 
 ACTIVE = {"queued", "running"}
 TERMINAL = {"completed", "failed", "timed_out", "cancelled"}
+_ACTIVE_LOCK = ".active.lock"
 MAX_RECORD_BYTES = 65536
 MAX_TASK_CHARS = 8000
 MAX_SUMMARY_CHARS = 4000
@@ -288,7 +290,7 @@ def _job_record_path(root, job_id):
     return Path(root) / (job_id + ".json")
 
 
-def read_job_record(root, job_id):
+def read_job_record(root, job_id, *, directory=None):
     """Read one sealed record from ``root`` without any store side effects.
 
     Same contract, validation order and failure taxonomy as the production
@@ -299,11 +301,12 @@ def read_job_record(root, job_id):
     reconcile; the record is rejected fail-closed on any contract violation.
     """
     root = Path(root)
-    if root.is_symlink():
+    if directory is None and root.is_symlink():
         raise JobError("JOB_STORE_CORRUPT", "Job store root cannot be a symlink")
     try:
-        fd = os.open(_job_record_path(root, job_id),
-                     os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        path = _job_record_path(root if directory is None else Path(), job_id)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                     dir_fd=directory)
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("not regular")
@@ -405,6 +408,80 @@ def compact_adapter_terminal(record, fields):
     return fields
 
 
+def _open_job_lock(path, *, dir_fd=None, create=True):
+    flags = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags | (os.O_RDWR | os.O_CREAT if create else os.O_RDONLY),
+                     0o600, dir_fd=dir_fd)
+    except OSError:
+        raise JobError("JOB_STORE_CORRUPT", "Job lock is unavailable") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise JobError("JOB_STORE_CORRUPT", "Invalid lock file")
+        if create:
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _try_active_lease(path, *, dir_fd=None, create=True):
+    fd = _open_job_lock(path, dir_fd=dir_fd, create=create)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _job_records(root, *, directory=None):
+    # Include all namespaces, even malformed candidates, across config changes.
+    try:
+        candidates = [name for name in os.listdir(root if directory is None else directory)
+                      if fnmatchcase(name, "*JOB-*.json")]
+        return [read_job_record(root, Path(name).stem, directory=directory) for name in sorted(candidates)]
+    except JobError as error:
+        if error.code == "JOB_NOT_FOUND":
+            raise JobError("JOB_STORE_CORRUPT", "Registry contains an invalid job filename") from None
+        raise
+
+
+@contextmanager
+def maintenance_lease(root, *, device, inode, create=False):
+    """Hold the admission lease for a verified store without reconciling jobs."""
+    root = Path(root)
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(directory)
+        if (root.resolve(strict=True) != root or (info.st_dev, info.st_ino) != (device, inode)
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+            raise JobError("JOB_STORE_BOUNDARY", "Managed job store identity changed")
+        fd = _try_active_lease(_ACTIVE_LOCK, dir_fd=directory, create=create)
+        if fd is None:
+            raise JobError("JOB_STORE_BUSY", "Gateway queue is busy")
+        try:
+            lease = os.fstat(fd)
+            if lease.st_uid != os.getuid() or stat.S_IMODE(lease.st_mode) != 0o600:
+                raise JobError("JOB_STORE_BOUNDARY", "Job lease must be private and owned by the gateway UID")
+            if any(record["status"] in ACTIVE for record in _job_records(root, directory=directory)):
+                raise JobError("JOB_STORE_BUSY", "Gateway queue is not drained")
+            # Refuse path or lease replacement before allowing any service mutation.
+            current = root.lstat()
+            if (current.st_dev, current.st_ino) != (device, inode) or not os.path.samestat(
+                    os.stat(_ACTIVE_LOCK, dir_fd=directory, follow_symlinks=False), lease):
+                raise JobError("JOB_STORE_BOUNDARY", "Managed job store or lease was replaced")
+            yield
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+
+
 class JobStore:
     _REGISTRY_LOCK = ".registry.lock"
 
@@ -462,15 +539,7 @@ class JobStore:
             self._pid = os.getpid()
 
     def _open_lock(self, name):
-        try:
-            fd = os.open(self._root / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        except OSError:
-            raise JobError("JOB_STORE_CORRUPT", "Job lock is unavailable") from None
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            raise JobError("JOB_STORE_CORRUPT", "Invalid lock file")
-        os.fchmod(fd, 0o600)
-        return fd
+        return _open_job_lock(self._root / name)
 
     @contextmanager
     def _guard(self):
@@ -484,13 +553,7 @@ class JobStore:
                 os.close(fd)
 
     def _try_lease(self):
-        fd = self._open_lock(".active.lock")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return None
-        return fd
+        return _try_active_lease(self._root / _ACTIVE_LOCK)
 
     def _job_path(self, job_id):
         return _job_record_path(self._root, job_id)
@@ -557,13 +620,7 @@ class JobStore:
         return data
 
     def _records(self):
-        # Scan every namespace, including malformed candidates, across config changes.
-        try:
-            return [self._read(p.stem) for p in sorted(self._root.glob("*JOB-*.json"))]
-        except JobError as error:
-            if error.code == "JOB_NOT_FOUND":
-                raise JobError("JOB_STORE_CORRUPT", "Registry contains an invalid job filename") from None
-            raise
+        return _job_records(self._root)
 
     def _reconcile_unleased(self):
         records = self._records()  # validate all first; corruption fails closed

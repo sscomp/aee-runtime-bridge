@@ -42,6 +42,9 @@ def main():
     args = sys.argv[2:]
     reap = args[:1] == ['--reap-descendants']
     if reap:
+        if not sys.platform.startswith('linux'):
+            # kqueue and process groups cannot prove that a setsid child exited.
+            return 125
         args = args[1:]
     stopping = False
 
@@ -60,11 +63,16 @@ def main():
             watcher.control([select.kevent(parent, filter=select.KQ_FILTER_PROC,
                 flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
                 fflags=select.KQ_NOTE_EXIT)], 0, 0)
-        except ProcessLookupError:
-            terminate()
+        except OSError:
+            watcher.close()
+            return 125
+
         def watch_parent():
-            watcher.control(None, 1)
-            terminate()
+            try:
+                watcher.control(None, 1)
+            finally:
+                # A failed watcher provides no lifecycle guarantee either.
+                terminate()
         threading.Thread(target=watch_parent, daemon=True).start()
     elif sys.platform.startswith('linux'):
         libc = ctypes.CDLL(None, use_errno=True)

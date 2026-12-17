@@ -165,6 +165,11 @@ class HardenedProtocol(unittest.TestCase):
     def test_async_dispatch_result_and_identity_agree_with_discovery(self):
         gateway = self.gateway
         discovery = gateway.discover_agent("codex")
+        if sys.platform == 'darwin':
+            # The C fixture is Mach-O here. Exercise the real native adapter
+            # and keep the separate Linux broker assertions below.
+            self.assert_darwin_adapter_result(discovery)
+            return
 
         async def checks(rpc):
             args = {"agent": "codex", "task": "--help", "working_directory": self.source,
@@ -220,6 +225,40 @@ class HardenedProtocol(unittest.TestCase):
         for thread in list(gateway._dispatch_pool.values()):
             thread.join(2)
         self.assertFalse(gateway._dispatch_pool)
+
+    def assert_darwin_adapter_result(self, discovery):
+        async def checks(rpc):
+            args = {"agent": "codex", "task": "darwin-fixture", "working_directory": self.source}
+            _, body = await rpc("tools/call", {"name": "aee_dispatch", "arguments": args})
+            queued = self.payload(body)
+            self.assertTrue(queued["ok"], queued)
+            deadline = asyncio.get_running_loop().time() + 8
+            while True:
+                _, body = await rpc("tools/call", {"name": "aee_job_result",
+                    "arguments": {"job_id": queued["job_id"]}})
+                result = self.payload(body)
+                if result.get("error_code") != "JOB_NOT_COMPLETE":
+                    break
+                self.assertLess(asyncio.get_running_loop().time(), deadline)
+                await asyncio.sleep(.01)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["exit_code"], 0)
+            self.assertTrue(result["summary"].endswith("darwin-fixture"))
+            self.assertEqual(result["execution"]["adapter"]["executable"], discovery["executable"])
+            self.assertEqual(result["execution"]["adapter"]["version"], discovery["version"])
+        asyncio.run(self.with_client(checks))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Darwin rejects the Linux broker contract')
+    def test_darwin_broker_is_not_advertised_or_admitted(self):
+        gateway = self.gateway
+        with patch.object(gateway, 'deployment_policy', return_value={'schema': 'fixture'}), \
+                patch.object(gateway, 'deployment_gate_approved', return_value=True):
+            entry = next(item for item in gateway.discover_agents() if item['agent'] == 'codex')
+            self.assertNotIn('read_only', entry['dispatch_modes'])
+            with self.assertRaises(gateway._JobError) as caught:
+                gateway.dispatch_job('codex', 'fixture', self.source, 'read_only')
+        self.assertEqual(caught.exception.code, 'AGENT_UNAVAILABLE')
+        self.assertFalse(gateway.JOB_STORE.has_active())
 
     def test_eight_concurrent_requests_one_queued_and_seven_busy(self):
         async def checks(rpc):

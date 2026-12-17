@@ -75,7 +75,7 @@ class HermesDispatchParity(unittest.TestCase):
         self.cwd = self.root / 'work'
         self.cwd.mkdir()
         self.cli = self.root / 'hermes'
-        self.cli.write_text(f'#!{sys.executable}\n' + CLI)
+        self.cli.write_text(f'#!{sys._base_executable}\n' + CLI)
         self.cli.chmod(0o700)
         self.policy = self.root / 'policy.json'
         self.principal = digest('fixture-bridge')
@@ -261,6 +261,12 @@ fi
                     shim.parent.mkdir()
                     (shim.hardlink_to if hard_link else shim.symlink_to)(mise)
                     os.environ['A3_ADAPTER_HERMES_BIN'] = str(shim)
+                    if sys.platform == 'darwin':
+                        with patch.object(job_adapters, 'run_bounded') as probe:
+                            self.assertEqual(self.gateway.discover_agent('hermes')['error_code'],
+                                             'ADAPTER_NOT_INSTALLED')
+                            probe.assert_not_called()
+                        continue
                     self.assertEqual(self.gateway.discover_agent('hermes')['executable'], str(self.cli))
                     result = self.read(self.dispatch('ok')['job_id'])
                     self.assertTrue(result['ok'], result)
@@ -305,9 +311,31 @@ fi
                     os.environ['A3_ADAPTER_HERMES_BIN'] = str(cli)
                     spec, executable = job_adapters.resolve_adapter('hermes')
                     self.assertEqual(executable, str(cli))
+                    if cli == explicit and platform != 'linux':
+                        with self.assertRaisesRegex(JobError, 'requires Linux descendant cleanup'):
+                            job_adapters.verify_autonomous_capabilities('hermes', executable)
+                        continue
                     self.assertIsNone(job_adapters.verify_autonomous_capabilities('hermes', executable))
                     argv = spec.build_argv(str(self.cwd), executable, 'autonomous')
                     self.assertEqual('--toolsets' in argv, cli == self.cli)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'native Darwin admission')
+    def test_explicit_wrapper_is_refused_by_registry_admission_and_worker(self):
+        explicit = self.root / 'hermes-aee'
+        explicit.symlink_to(self.cli)
+        os.environ['A3_ADAPTER_HERMES_BIN'] = str(explicit)
+        entry = next(entry for entry in self.gateway.discover_agents() if entry['agent'] == 'hermes')
+        self.assertFalse(entry['autonomous_supported'])
+        self.assertNotIn('autonomous', entry['dispatch_modes'])
+        self.assertEqual(self.dispatch('fixture')['error_code'], 'ADAPTER_UNSUPPORTED')
+        self.assertFalse(self.gateway.JOB_STORE.list_ids())
+        spec, executable = job_adapters.resolve_adapter('hermes')
+        identity = job_adapters.adapter_identity('hermes')
+        with patch.object(job_adapters, 'run_streamed') as worker:
+            with self.assertRaisesRegex(JobError, 'requires Linux descendant cleanup'):
+                job_adapters._execute_adapter_job(spec, executable, {'adapter': identity}, 'fixture',
+                    str(self.cwd), limits=process.Limits(timeout=3), mode='autonomous')
+            worker.assert_not_called()
 
     @patch.object(job_adapters, '_check_hermes_runtime')
     def test_oneshot_uses_packaged_interpreter_and_refuses_false_positives(self, runtime):

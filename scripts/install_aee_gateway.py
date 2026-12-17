@@ -42,6 +42,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT))
 
 from scripts.validate_profiles import (  # noqa: E402
@@ -691,6 +693,10 @@ def main():
     parser.add_argument('--uninstall', action='store_true')
     parser.add_argument('--backup-dir', help='backup root (default ~/.local/state/aee-installer/backups)')
     parser.add_argument('--receipt', help='write receipt JSON to this path')
+    parser.add_argument('--launchd-label', help='unique reverse-DNS macOS LaunchAgent label')
+    parser.add_argument('--source-sha', help='full SHA of the prepared macOS release checkout')
+    parser.add_argument('--legacy-store-identity',
+                        help='reviewed JSON job-store identity for offline macOS migration or rollback')
     args = parser.parse_args()
     args.unit_mode_user = args.unit_mode == 'user'
 
@@ -699,6 +705,25 @@ def main():
     if len(selected) > 1:
         parser.error('at most one of --check/--dry-run/--apply/--rollback-last/'
                      '--uninstall may be given')
+
+    if sys.platform == 'darwin':
+        from scripts import install_aee_gateway_launchd
+        if not selected or (not (args.rollback_last or args.uninstall)
+                            and not all((args.profile, args.release_dir, args.env_path))):
+            parser.error('macOS requires a mode, profile, release and env (except maintenance modes)')
+        receipt, code = install_aee_gateway_launchd.deployment(
+            args, _python_literal(args) if args.release_dir else None)
+        if args.receipt:
+            try:
+                with open(args.receipt, 'x', encoding='utf-8') as output:
+                    json.dump(receipt, output, indent=2)
+            except OSError:
+                receipt['receipt_error'] = 'Could not create receipt file'
+                code = 2
+        print(json.dumps(receipt, indent=1))
+        sys.exit(code)
+    if args.launchd_label or args.source_sha or args.legacy_store_identity:
+        parser.error('launchd options require macOS')
 
     if args.rollback_last or args.uninstall:
         # Maintenance modes: provenance comes from backup METAs; the release

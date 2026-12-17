@@ -17,6 +17,8 @@ The sequence has five tiers; stop at the tier your authorization allows:
   accounts, pinned binaries, operator review gate. Adds native telemetry receipts,
   cgroup containment checks and broker corroboration on top of §2c.
 
+For native Intel and Apple silicon user LaunchAgents, use the [macOS Secure MCP procedure](macos-secure-mcp.md). The stage-2 ELF broker instructions below apply to Linux.
+
 ## 0. Host tooling (user-level, reversible, no root)
 
 ```bash

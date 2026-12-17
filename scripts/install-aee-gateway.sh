@@ -11,4 +11,4 @@
 # full/mini/edge/developer) is unaffected by this tool.
 set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec python3 "${script_dir}/install_aee_gateway.py" "$@"
+exec python3 -B "${script_dir}/install_aee_gateway.py" "$@"
