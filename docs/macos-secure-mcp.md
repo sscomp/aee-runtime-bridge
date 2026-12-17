@@ -80,12 +80,17 @@ relative `entrypoint` (`bin/hermes`) and `files`, an exact map of every
 regular package-relative path to its SHA-256, including the interpreter,
 entrypoint, dependencies and `pyvenv.cfg`. Keep the package outside
 writable agent workspaces. Launch selects that entrypoint and uses the same
-verified interpreter for probes and native dispatch. The optional
+verified interpreter for probes and native dispatch. Verification hashes opened
+files through directory descriptors, checks file and directory identity around
+reads, and does not cache trust between requests or across subprocess probes.
+The optional
 `A3_ADAPTER_HERMES_BIN` must match it. A bad pin or mutated/incomplete package
 fails closed. Probe runs cannot repair the installation. On Darwin the probe
 child is additionally denied network and writes outside its disposable
 profile. The verified package must itself advertise the supported native
-JSON event and argument contract.
+JSON event and argument contract. A Hermes tool pair may report its identifier as
+`tool_call_id`, `tool_id` or `id`. If multiple fields are present they must
+agree. Tool results still require explicit successful status and complete pairing.
 
 The Darwin kqueue guard watches Gateway exit, pins the admitted working
 directory by fd, and kills the owned process group on cancellation/timeout or

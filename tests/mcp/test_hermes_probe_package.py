@@ -76,6 +76,57 @@ class HermesProbePackage(unittest.TestCase):
         with self.assertRaisesRegex(JobError, 'closure missing or invalid'):
             resolve_adapter('hermes')
 
+    def test_path_replacement_during_hash_does_not_pass(self):
+        original = hashlib.file_digest
+        replacement = self.root / 'replacement'
+        replacement.write_bytes(self.entry.read_bytes())
+
+        def replace_entry(handle, algorithm):
+            digest = original(handle, algorithm)
+            if handle.name == tested_fd[0]:
+                os.replace(replacement, self.entry)
+            return digest
+
+        real_open = os.open
+        tested_fd = [None]
+
+        def observe_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if path == 'hermes' and kwargs.get('dir_fd') is not None:
+                tested_fd[0] = fd
+            return fd
+
+        with patch('aee.mcp_runtime.hermes_probe.os.open', side_effect=observe_open), \
+                patch('aee.mcp_runtime.hermes_probe.hashlib.file_digest', side_effect=replace_entry):
+            with self.assertRaisesRegex(JobError, 'closure missing or invalid'):
+                resolve_adapter('hermes')
+
+    def test_manifest_changes_and_symlink_replacements_stay_rejected(self):
+        interpreter = self.package / 'bin/python'
+        original = interpreter.read_bytes()
+        interpreter.write_bytes(b'X' + original[1:])
+        with self.assertRaisesRegex(JobError, 'closure missing or invalid'):
+            pinned_package()
+        interpreter.write_bytes(original)
+        external = self.root / 'identical'
+        external.write_bytes(self.entry.read_bytes())
+        self.entry.unlink()
+        self.entry.symlink_to(external)
+        with self.assertRaisesRegex(JobError, 'closure missing or invalid'):
+            pinned_package()
+        self.entry.unlink()
+        self.entry.write_bytes(external.read_bytes())
+        self.manifest.write_bytes(self.manifest.read_bytes() + b' ')
+        with self.assertRaisesRegex(JobError, 'closure missing or invalid'):
+            pinned_package()
+
+    def test_probe_rejects_unsupported_reaping_before_running_oneshot_checks(self):
+        with patch('aee.mcp_runtime.job_adapters.supports_descendant_reaping', return_value=False), \
+                patch('aee.mcp_runtime.job_adapters._hermes_help', return_value='--yolo --toolsets') as help_probe:
+            with self.assertRaisesRegex(JobError, 'requires Linux descendant cleanup'):
+                verify_autonomous_capabilities('hermes', str(self.entry))
+        help_probe.assert_called_once_with([str(self.entry)], 'chat')
+
     def test_missing_and_ambiguous_paths_fail_closed(self):
         with patch.dict(os.environ, {'AEE_HERMES_PROBE_MANIFEST': str(self.root / 'missing')}):
             with self.assertRaisesRegex(JobError, 'closure missing or invalid'):

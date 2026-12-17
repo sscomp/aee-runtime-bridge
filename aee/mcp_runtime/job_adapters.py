@@ -656,6 +656,10 @@ def _hermes_launch(executable):
             and (not query_choices or '-' in query_choices[1].split(','))):
         return None
 
+    # A host that cannot enforce fallback cleanup must not boot the fallback.
+    if not supports_descendant_reaping():
+        raise JobError('ADAPTER_UNSUPPORTED', 'Hermes oneshot requires Linux descendant cleanup')
+
     # The packaged Python entry point identifies the interpreter that owns
     # Hermes. Reuse the accepted oneshot wrapper and keep the task on stdin.
     if not _has_flags(_hermes_help([executable]), ('--oneshot',)):
